@@ -43,6 +43,10 @@ path = "../../tests/native_adb_integration.rs"
 name = "query_integration"
 path = "../../tests/query_integration.rs"
 
+[[test]]
+name = "v2_agent_cli_contract"
+path = "../../tests/v2_agent_cli_contract.rs"
+
 [dependencies]
 ciallogcat = { package = "ciallogcat-core", path = "../core" }
 jiff = "0.2"
