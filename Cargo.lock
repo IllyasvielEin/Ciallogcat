@@ -662,7 +662,7 @@ dependencies = [
 
 [[package]]
 name = "ciallogcat"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "ciallogcat-core",
  "eframe",
@@ -676,7 +676,7 @@ dependencies = [
 
 [[package]]
 name = "ciallogcat-cli"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "ciallogcat-core",
  "crc32fast",
@@ -696,7 +696,7 @@ dependencies = [
 
 [[package]]
 name = "ciallogcat-core"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "jiff",
  "regex",
