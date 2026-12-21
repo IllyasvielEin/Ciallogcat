@@ -13,27 +13,15 @@ pub enum LogBuffer {
     All,
 }
 
+use LogBuffer::*;
+
 impl LogBuffer {
-    pub const CHOICES: [Self; 6] = [
-        Self::Main,
-        Self::System,
-        Self::Crash,
-        Self::Events,
-        Self::Radio,
-        Self::All,
-    ];
+    pub const CHOICES: [Self; 6] = [Main, System, Crash, Events, Radio, All];
     pub fn name(self) -> &'static str {
-        match self {
-            Self::Main => "main",
-            Self::System => "system",
-            Self::Crash => "crash",
-            Self::Events => "events",
-            Self::Radio => "radio",
-            Self::All => "all",
-        }
+        ["main", "system", "crash", "events", "radio", "all"][self as usize]
     }
     pub fn defaults() -> Vec<Self> {
-        vec![Self::Main, Self::System, Self::Crash]
+        vec![Main, System, Crash]
     }
     pub fn normalize(buffers: &mut Vec<Self>) {
         buffers.sort();
@@ -58,37 +46,26 @@ pub enum Level {
     Fatal,
 }
 
+use Level::*;
+
 impl Level {
-    pub const ALL: [Self; 6] = [
-        Self::Verbose,
-        Self::Debug,
-        Self::Info,
-        Self::Warn,
-        Self::Error,
-        Self::Fatal,
-    ];
+    pub const ALL: [Self; 6] = [Verbose, Debug, Info, Warn, Error, Fatal];
+    const LETTERS: [&str; 6] = ["V", "D", "I", "W", "E", "F"];
 
     pub fn from_letter(value: char) -> Option<Self> {
-        match value {
-            'V' => Some(Self::Verbose),
-            'D' => Some(Self::Debug),
-            'I' => Some(Self::Info),
-            'W' => Some(Self::Warn),
-            'E' => Some(Self::Error),
-            'F' | 'A' => Some(Self::Fatal),
-            _ => None,
-        }
+        Some(match value {
+            'V' => Verbose,
+            'D' => Debug,
+            'I' => Info,
+            'W' => Warn,
+            'E' => Error,
+            'F' | 'A' => Fatal,
+            _ => return None,
+        })
     }
 
     pub fn short(self) -> &'static str {
-        match self {
-            Self::Verbose => "V",
-            Self::Debug => "D",
-            Self::Info => "I",
-            Self::Warn => "W",
-            Self::Error => "E",
-            Self::Fatal => "F",
-        }
+        Self::LETTERS[self as usize]
     }
 }
 
@@ -189,7 +166,7 @@ impl LogEntry {
     pub fn marker(message: impl Into<Arc<str>>) -> Self {
         Self {
             kind: LogEntryKind::Marker,
-            ..Self::new("", 0, 0, "logcat", Level::Info, message)
+            ..Self::unparsed(message)
         }
     }
 
@@ -249,6 +226,19 @@ pub fn package_owns_process(package: &str, process: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn buffer_and_priority_names_are_consistent() {
+        for buffer in LogBuffer::CHOICES {
+            assert_eq!(serde_json::to_value(buffer).unwrap(), buffer.name());
+        }
+        for level in Level::ALL {
+            assert_eq!(
+                Level::from_letter(level.short().parse().unwrap()),
+                Some(level)
+            );
+        }
+    }
 
     #[test]
     fn clipboard_formatter_preserves_unicode_padding_and_numeric_widths() {

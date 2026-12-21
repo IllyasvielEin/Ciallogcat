@@ -17,51 +17,47 @@ pub struct RecordIdentity {
 /// Owned by a live document, not by the rolling store or the UI selection.
 /// Clear, retention, pause and reconnect must keep this same allocator.
 pub struct Session {
-    id: SessionId,
-    seq: u64,
-    segment: u64,
-    attempt: u64,
+    position: RecordIdentity,
     started: bool,
 }
 
 impl Default for Session {
     fn default() -> Self {
-        Self::new()
+        Self {
+            position: RecordIdentity {
+                session_id: SessionId::new_v4(),
+                seq: 0,
+                segment: 0,
+                attempt: 0,
+                observed_unix_ms: None,
+            },
+            started: false,
+        }
     }
 }
 
 impl Session {
-    pub fn new() -> Self {
-        Self {
-            id: SessionId::new_v4(),
-            seq: 0,
-            segment: 0,
-            attempt: 0,
-            started: false,
-        }
-    }
-
     pub fn id(&self) -> SessionId {
-        self.id
+        self.position.session_id
     }
 
     pub fn last_seq(&self) -> u64 {
-        self.seq
+        self.position.seq
     }
 
     pub fn begin_attempt(&mut self) -> Option<u64> {
         self.started = false;
-        self.attempt = self.attempt.checked_add(1)?;
-        Some(self.attempt)
+        self.position.attempt = self.position.attempt.checked_add(1)?;
+        Some(self.position.attempt)
     }
 
     pub fn stream_started(&mut self) -> Option<u64> {
-        if self.attempt == 0 || self.started {
+        if self.position.attempt == 0 || self.started {
             return None;
         }
-        self.segment = self.segment.checked_add(1)?;
+        self.position.segment = self.position.segment.checked_add(1)?;
         self.started = true;
-        Some(self.segment)
+        Some(self.position.segment)
     }
 
     /// Refuses unstarted streams and counter exhaustion instead of reusing IDs.
@@ -69,14 +65,9 @@ impl Session {
         if !self.started {
             return None;
         }
-        self.seq = self.seq.checked_add(1)?;
-        Some(RecordIdentity {
-            session_id: self.id,
-            seq: self.seq,
-            segment: self.segment,
-            attempt: self.attempt,
-            observed_unix_ms,
-        })
+        self.position.seq = self.position.seq.checked_add(1)?;
+        self.position.observed_unix_ms = observed_unix_ms;
+        Some(self.position)
     }
 }
 
@@ -86,7 +77,7 @@ mod tests {
 
     #[test]
     fn identities_survive_store_clear_retention_and_reconnect() {
-        let mut session = Session::new();
+        let mut session = Session::default();
         session.begin_attempt().unwrap();
         session.stream_started().unwrap();
         let first = session.next_record(Some(42)).unwrap();
@@ -97,7 +88,7 @@ mod tests {
         let second = session.next_record(None).unwrap();
         assert_eq!(first.session_id, second.session_id);
         assert_eq!((second.seq, second.segment, second.attempt), (2, 2, 3));
-        assert_ne!(session.id(), Session::new().id());
+        assert_ne!(session.id(), Session::default().id());
         assert_eq!(second.observed_unix_ms, None);
         assert_eq!(
             serde_json::from_str::<RecordIdentity>(&serde_json::to_string(&second).unwrap())
@@ -108,7 +99,7 @@ mod tests {
 
     #[test]
     fn counters_never_wrap_or_stamp_before_start() {
-        let mut session = Session::new();
+        let mut session = Session::default();
         assert_eq!(session.stream_started(), None);
         assert_eq!(session.next_record(None), None);
         session.begin_attempt().unwrap();
@@ -118,12 +109,12 @@ mod tests {
         session.begin_attempt().unwrap();
         assert_eq!(session.next_record(None), None);
         session.stream_started().unwrap();
-        session.seq = u64::MAX;
+        session.position.seq = u64::MAX;
         assert_eq!(session.next_record(None), None);
         assert_eq!(session.last_seq(), u64::MAX);
-        session.attempt = u64::MAX;
+        session.position.attempt = u64::MAX;
         assert_eq!(session.begin_attempt(), None);
-        session.segment = u64::MAX;
+        session.position.segment = u64::MAX;
         assert_eq!(session.stream_started(), None);
     }
 }

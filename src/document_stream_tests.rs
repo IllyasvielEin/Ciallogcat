@@ -6,7 +6,7 @@ use std::io::Cursor;
 const BUDGET: usize = 16 * 1024 * 1024;
 
 fn sample() -> Document {
-    let mut session = Session::new();
+    let mut session = Session::default();
     let header = DocumentHeader::live(session.id(), "TEST-USB".into(), LogBuffer::defaults());
     let mut entries = LogStore::default();
     let mut summary = Summary::default();

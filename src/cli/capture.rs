@@ -217,7 +217,7 @@ fn confirmation(ok: bool) -> &'static str {
 
 fn run(config: Config, status: &mut Status, sink: Box<dyn Write + Send>) -> Result<()> {
     let cancel = signal()?;
-    let mut session = Session::new();
+    let mut session = Session::default();
     let mut header =
         DocumentHeader::live(session.id(), config.serial.clone(), config.buffers.clone());
     header.source.capture_scope = config.scope.clone();
