@@ -6,15 +6,14 @@ use std::ops::Range;
 pub(super) fn detail_layout(
     text: &str,
     offset: usize,
-    hits: &[std::ops::Range<usize>],
+    hits: &[Range<usize>],
     current: Option<usize>,
-    color: Color32,
-    dark: bool,
+    visuals: &egui::Visuals,
 ) -> LayoutJob {
     let mut job = LayoutJob::default();
     let base = TextFormat {
-        font_id: FontId::new(12.5, FontFamily::Monospace),
-        color,
+        font_id: FontId::monospace(12.5),
+        color: visuals.text_color(),
         ..Default::default()
     };
     let mut cursor = 0;
@@ -32,12 +31,12 @@ pub(super) fn detail_layout(
         let mut highlighted = base.clone();
         highlighted.background = if current == Some(index) {
             Color32::from_rgb(135, 92, 12)
-        } else if dark {
+        } else if visuals.dark_mode {
             Color32::from_rgb(87, 70, 24)
         } else {
             Color32::from_rgb(255, 232, 159)
         };
-        highlighted.color = if current == Some(index) || dark {
+        highlighted.color = if current == Some(index) || visuals.dark_mode {
             Color32::from_rgb(255, 235, 175)
         } else {
             Color32::from_rgb(100, 60, 0)
@@ -47,6 +46,17 @@ pub(super) fn detail_layout(
     }
     job.append(&text[cursor..], 0.0, base);
     job
+}
+
+pub fn loss_note(truncated: bool, lossy: bool) -> String {
+    let mut note = String::new();
+    if truncated {
+        note += &tr!(" · 已截断");
+    }
+    if lossy {
+        note += &tr!(" · 显示发生 UTF-8 替换");
+    }
+    note
 }
 
 pub fn segments(text: &str) -> Vec<Range<usize>> {
@@ -118,33 +128,27 @@ impl CiallogcatApp {
             .size_range(110.0..=maximum)
             .show(root, |ui| {
                 ui.horizontal_wrapped(|ui| self.detail_actions(ui, i, &e));
-                let mut meta = e.log_fields().map_or_else(
-                    || format!("[{}]", e.kind.label()),
-                    |f| {
-                        let source = match f.process_source {
-                            Some(model::ProcessSource::PsSnapshot) => tr!(" (ps 推测)"),
-                            Some(model::ProcessSource::LogLifecycle) => tr!(" (日志推断)"),
-                            None => String::new(),
-                        };
-                        format!(
-                            "{}  {}  {} / {}  {}{}  {}",
-                            f.time,
-                            f.level.short(),
-                            f.pid,
-                            f.tid,
-                            f.process_name(),
-                            source,
-                            f.tag
-                        )
-                    },
-                );
-                if let Some(loss) = &e.text_loss {
-                    if loss.truncated {
-                        meta += &tr!(" · 已截断");
-                    }
-                    if loss.invalid_utf8_replaced {
-                        meta += &tr!(" · 显示发生 UTF-8 替换");
-                    }
+                let mut meta = if let Some(f) = e.log_fields() {
+                    let model::LogEntry {
+                        time,
+                        pid,
+                        tid,
+                        tag,
+                        ..
+                    } = f;
+                    let source = match f.process_source {
+                        Some(model::ProcessSource::PsSnapshot) => tr!(" (ps 推测)"),
+                        Some(model::ProcessSource::LogLifecycle) => tr!(" (日志推断)"),
+                        None => String::new(),
+                    };
+                    let level = f.level.short();
+                    let process = f.process_name();
+                    format!("{time}  {level}  {pid} / {tid}  {process}{source}  {tag}")
+                } else {
+                    format!("[{}]", e.kind.label())
+                };
+                if let Some(loss) = e.text_loss {
+                    meta += &loss_note(loss.truncated, loss.invalid_utf8_replaced);
                 }
                 ui.add(egui::Label::new(RichText::new(&meta).monospace()).truncate())
                     .on_hover_text(meta);
@@ -227,14 +231,7 @@ impl View {
         scroll.show_rows(ui, line, rows.len(), |ui, visible| {
             for r in &rows[visible] {
                 let chunk = text[r.clone()].trim_end_matches(['\r', '\n']);
-                let job = detail_layout(
-                    chunk,
-                    r.start,
-                    &hits.ranges,
-                    hits.current,
-                    ui.visuals().text_color(),
-                    ui.visuals().dark_mode,
-                );
+                let job = detail_layout(chunk, r.start, &hits.ranges, hits.current, ui.visuals());
                 ui.add(
                     egui::Label::new(job)
                         .wrap_mode(egui::TextWrapMode::Extend)

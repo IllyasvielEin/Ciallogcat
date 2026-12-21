@@ -76,38 +76,39 @@ impl CiallogcatApp {
                 .max_height(320.0)
                 .show(ui, |ui| {
                     for p in report["observations"].as_array().into_iter().flatten() {
-                        let status = match p["status"].as_str().unwrap_or_default() {
-                            "success" => "成功",
-                            "unsupported" => "不支持",
-                            "permission_denied" => "无权限",
-                            "timed_out" => "超时",
-                            "cancelled" => "已取消",
-                            _ => "未知 / 未成功",
-                        };
-                        ui.collapsing(
-                            format!(
-                                "{} · {}",
-                                p["probe"].as_str().unwrap_or_default(),
-                                tr!(status)
-                            ),
-                            |ui| {
-                                for name in ["stdout", "stderr"] {
-                                    let stream=&p[name];
-                                    let flag=|field:&str,label:&str| if stream[field]==true {tr!(label)}else{String::new()};
-                                    ui.strong(tr!(
-                                        "%{label} · 保留 %{retained} / 实际 %{observed} 字节%{truncated}%{lossy}",
-                                        label = name, retained = stream["retained_bytes"], observed = stream["observed_bytes"],
-                                        truncated = flag("truncated"," · 已截断"), lossy = flag("lossy_utf8"," · 显示发生 UTF-8 替换")
-                                    ));
-                                    ui.monospace(stream["text"].as_str().unwrap_or_default());
-                                }
-                                if let Some(e) = p["error"].as_str() {
-                                    ui.label(e);
-                                }
-                            },
-                        );
+                        probe(ui, p);
                     }
                 });
         }
     }
+}
+
+fn probe(ui: &mut egui::Ui, p: &Value) {
+    let status = match p["status"].as_str().unwrap_or_default() {
+        "success" => "成功",
+        "unsupported" => "不支持",
+        "permission_denied" => "无权限",
+        "timed_out" => "超时",
+        "cancelled" => "已取消",
+        _ => "未知 / 未成功",
+    };
+    let title = p["probe"].as_str().unwrap_or_default();
+    ui.collapsing(format!("{title} · {}", tr!(status)), |ui| {
+        for name in ["stdout", "stderr"] {
+            let stream = &p[name];
+            let note =
+                reading_ui::loss_note(stream["truncated"] == true, stream["lossy_utf8"] == true);
+            ui.strong(tr!(
+                "%{label} · 保留 %{retained} / 实际 %{observed} 字节%{note}",
+                label = name,
+                retained = stream["retained_bytes"],
+                observed = stream["observed_bytes"],
+                note = note
+            ));
+            ui.monospace(stream["text"].as_str().unwrap_or_default());
+        }
+        if let Some(e) = p["error"].as_str() {
+            ui.label(e);
+        }
+    });
 }

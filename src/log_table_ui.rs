@@ -265,15 +265,8 @@ impl View {
             .take(24)
             .map(|m| m.start() + prefix.len()..m.end() + prefix.len())
             .collect();
-        let style = ui.visuals();
-        reading_ui::detail_layout(
-            &format!("{prefix}{msg}"),
-            0,
-            &hits,
-            None,
-            style.text_color(),
-            style.dark_mode,
-        )
+        let text = format!("{prefix}{msg}");
+        reading_ui::detail_layout(&text, 0, &hits, None, ui.visuals())
     }
 
     fn draw_row(

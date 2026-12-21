@@ -448,9 +448,9 @@ _version: 2
 "部分查询未完成或输出受限；下方逐项保留结果。":
   en: "Some queries did not complete or output was limited; results are kept per item below."
   zh-CN: "部分查询未完成或输出受限；下方逐项保留结果。"
-"%{label} · 保留 %{retained} / 实际 %{observed} 字节%{truncated}%{lossy}":
-  en: "%{label} · kept %{retained} / observed %{observed} bytes%{truncated}%{lossy}"
-  zh-CN: "%{label} · 保留 %{retained} / 实际 %{observed} 字节%{truncated}%{lossy}"
+"%{label} · 保留 %{retained} / 实际 %{observed} 字节%{note}":
+  en: "%{label} · kept %{retained} / observed %{observed} bytes%{note}"
+  zh-CN: "%{label} · 保留 %{retained} / 实际 %{observed} 字节%{note}"
 " · 已截断":
   en: " · truncated"
   zh-CN: " · 已截断"

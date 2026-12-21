@@ -108,7 +108,8 @@ fn long_details_cap_hits_and_invalidate_on_selection_or_search_change() {
 #[test]
 fn highlight_keeps_cross_boundary_and_zero_width_matches_valid() {
     for (at, part, expected) in [(0, "prefix", "fix"), (6, "后缀", "后")] {
-        let job = reading_ui::detail_layout(part, at, &[3..9, 9..9], Some(0), Color32::WHITE, true);
+        let job =
+            reading_ui::detail_layout(part, at, &[3..9, 9..9], Some(0), &egui::Visuals::dark());
         assert_eq!(job.text, part);
         let highlighted = job
             .sections
