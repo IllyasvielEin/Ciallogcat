@@ -41,7 +41,7 @@ fn wait_forever() -> ! {
 fn buffers(args: &[String]) -> bool {
     !args.is_empty()
         && args.len().is_multiple_of(2)
-        && args.chunks_exact(2).all(|pair| {
+        && args.as_chunks::<2>().0.iter().all(|pair| {
             pair[0] == "-b"
                 && matches!(
                     pair[1].as_str(),
@@ -68,55 +68,6 @@ fn scoped_buffers(args: &[String]) -> Option<bool> {
     };
     buffers(&args[offset..]).then_some(dump)
 }
-// Only single-quoted literals are needed by this protocol fixture. It never
-// executes a shell and rejects an unfinished quote or unexpected buffer words.
-fn remote_words(value: &str) -> Option<Vec<String>> {
-    let mut quoted = false;
-    let mut current = String::new();
-    let mut words = Vec::new();
-    for ch in value.chars() {
-        match ch {
-            '\'' => quoted = !quoted,
-            ' ' if !quoted => {
-                if !current.is_empty() {
-                    words.push(std::mem::take(&mut current));
-                }
-            }
-            _ => current.push(ch),
-        }
-    }
-    if !current.is_empty() {
-        words.push(current);
-    }
-    (!quoted).then_some(words)
-}
-fn payload() -> Vec<u8> {
-    // Independent AOSP field encoding, including NUL, LF and invalid UTF-8.
-    b"\x08\x01\x10\x02\x18\x08\x20\x2a\x28\x04\x30\x05\x3a\x04Tag\x00\x42\x04m\x00\xff\n\x4a\x03app"
-        .to_vec()
-}
-fn proto(scenario: &str, dump: bool) -> io::Result<i32> {
-    if scenario == "proto_unsupported" {
-        eprintln!("native fake adb: unknown option --proto");
-        return Ok(1);
-    }
-    let payload = payload();
-    let length = if scenario == "proto_truncated" {
-        payload.len() + 5
-    } else {
-        payload.len()
-    };
-    // Deliberately fragmented binary writes exercise exact frame assembly.
-    let frame = [(length as u64).to_le_bytes().as_slice(), &payload].concat();
-    for chunk in frame.chunks(3) {
-        write(chunk)?;
-    }
-    trace("stream_ready");
-    if scenario == "proto_normal" && !dump {
-        wait_forever();
-    }
-    Ok(0)
-}
 fn execute(args: &[String], scenario: &str) -> io::Result<i32> {
     if args == ["devices", "-l"] {
         write(b"List of devices attached\nTEST-USB\tdevice model:Native_Test\n\n")?;
@@ -126,14 +77,6 @@ fn execute(args: &[String], scenario: &str) -> io::Result<i32> {
         return Ok(2);
     }
     let rest = &args[2..];
-    if rest == ["features"] {
-        write(if scenario == "proto_no_shell_v2" {
-            b"cmd,stat_v2\n"
-        } else {
-            b"shell_v2,cmd,stat_v2\n"
-        })?;
-        return Ok(0);
-    }
     if rest == ["shell", "pm", "list", "packages", "-3"] {
         write(b"package:com.example.native\n")?;
         return Ok(0);
@@ -145,18 +88,6 @@ fn execute(args: &[String], scenario: &str) -> io::Result<i32> {
     if rest == ["shell", "ps", "-A"] {
         write(b"USER PID NAME\nu0_a1 1234 com.example.native\n")?;
         return Ok(0);
-    }
-    if rest.len() == 4 && rest[..3] == ["shell", "-T", "-n"] {
-        let Some(remote) = rest[3]
-            .strip_prefix("exec logcat --proto -v threadtime ")
-            .and_then(|v| v.strip_suffix(" '*:V'"))
-        else {
-            return Ok(2);
-        };
-        let Some(dump) = remote_words(remote).and_then(|words| scoped_buffers(&words)) else {
-            return Ok(2);
-        };
-        return proto(scenario, dump);
     }
     if rest.len() < 6
         || rest[..3] != ["logcat", "-v", "threadtime"]

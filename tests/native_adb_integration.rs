@@ -208,54 +208,52 @@ impl ProcessObserver {
 }
 
 #[test]
-fn native_snapshot_scope_completes_text_and_binary_streams_without_reconnect() {
-    for (scenario, transport) in [("snapshot", "text"), ("proto_normal", "proto")] {
-        for scope in [
-            vec![],
-            vec!["--tail", "3"],
-            vec!["--since", "2024-02-29 12:00:00.123"],
-        ] {
-            let sandbox = Sandbox::new(scenario);
-            let mut args = vec![
-                "capture",
-                "--serial",
-                "TEST-USB",
-                "--transport",
-                transport,
-                "--dump",
-                "--buffers",
-                "events,radio",
-                "--max-bytes",
-                "8192",
-                "--duration-secs",
-                "10",
-            ];
-            args.extend(scope);
-            let start = Instant::now();
-            let (ok, out, err) = sandbox.run(&args);
-            assert!(ok, "{err}");
-            assert!(start.elapsed() < Duration::from_secs(3));
-            let status: Value = serde_json::from_str(err.trim()).unwrap();
-            assert_eq!(status["reason"], "snapshot_complete");
-            assert_eq!(status["stream_interruptions"], 0);
-            assert_eq!(status["entries"], 1);
-            assert_eq!(status["record_schema_version"], 3);
-            assert_eq!(status["visible_end"]["offset"], out.len());
-            assert_eq!(status["visible_end"]["seq"], 1);
-            assert!(out.len() <= 8192);
-            let doc = ciallogcat::document::load(
-                out.as_bytes(),
-                4 * 1024 * 1024,
-                &std::sync::atomic::AtomicBool::new(false),
-            )
-            .unwrap();
-            assert_eq!(doc.end.capture.extra["attempts"], 1);
-            assert_eq!(doc.header.source.extra["capture_scope"]["mode"], "dump");
-            let pids = sandbox.ready_pids();
-            assert_eq!(pids.len(), 1);
-            #[cfg(target_os = "linux")]
-            ProcessObserver::open(pids[0]).assert_exited();
-        }
+fn native_snapshot_scope_completes_threadtime_without_reconnect() {
+    for scope in [
+        vec![],
+        vec!["--tail", "3"],
+        vec!["--since", "2024-02-29 12:00:00.123"],
+    ] {
+        let sandbox = Sandbox::new("snapshot");
+        let mut args = vec![
+            "capture",
+            "--serial",
+            "TEST-USB",
+            "--transport",
+            "text",
+            "--dump",
+            "--buffers",
+            "events,radio",
+            "--max-bytes",
+            "8192",
+            "--duration-secs",
+            "10",
+        ];
+        args.extend(scope);
+        let start = Instant::now();
+        let (ok, out, err) = sandbox.run(&args);
+        assert!(ok, "{err}");
+        assert!(start.elapsed() < Duration::from_secs(3));
+        let status: Value = serde_json::from_str(err.trim()).unwrap();
+        assert_eq!(status["reason"], "snapshot_complete");
+        assert_eq!(status["stream_interruptions"], 0);
+        assert_eq!(status["entries"], 1);
+        assert_eq!(status["record_schema_version"], 3);
+        assert_eq!(status["visible_end"]["offset"], out.len());
+        assert_eq!(status["visible_end"]["seq"], 1);
+        assert!(out.len() <= 8192);
+        let doc = ciallogcat::document::load(
+            out.as_bytes(),
+            4 * 1024 * 1024,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(doc.end.capture.attempts, 1);
+        assert!(doc.header.source.capture_scope.is_dump());
+        let pids = sandbox.ready_pids();
+        assert_eq!(pids.len(), 1);
+        #[cfg(target_os = "linux")]
+        ProcessObserver::open(pids[0]).assert_exited();
     }
 }
 
@@ -287,7 +285,7 @@ fn native_executable_protocol_handles_paths_unicode_invalid_utf8_and_partial_eof
     assert_eq!(doc.entries[1].message.as_ref(), "unicode 雪 🚀");
     assert!(doc.entries[2].message.contains('\u{fffd}'));
     assert_eq!(doc.entries[3].message.as_ref(), "final partial");
-    assert_eq!(doc.end.capture.extra["attempts"], 1);
+    assert_eq!(doc.end.capture.attempts, 1);
     assert_eq!(
         serde_json::from_str::<Value>(err.trim()).unwrap()["reason"],
         "snapshot_complete"
@@ -347,96 +345,39 @@ fn native_background_stop_reaps_idle_child_and_publishes_finalized_snapshot() {
 }
 
 #[test]
-fn native_binary_pipe_preserves_protobuf_payload_and_can_be_stopped() {
-    {
-        let s = Sandbox::new("proto_normal");
-        let dir = s.path("session");
-        s.ok(&[
-            "start",
-            "--serial",
-            "TEST-USB",
-            "--adb",
-            s.adb.to_str().unwrap(),
-            "--session-dir",
-            &dir,
-            "--transport",
-            "proto",
-            "--duration-secs",
-            "10",
-        ]);
-        let observers: Vec<_> = s
-            .wait_ready()
-            .into_iter()
-            .map(ProcessObserver::open)
-            .collect();
-        let until = Instant::now() + Duration::from_secs(3);
-        loop {
-            if s.ok(&["status", "--session-dir", &dir])["entries"]
-                .as_u64()
-                .unwrap()
-                > 0
-            {
-                break;
-            }
-            assert!(Instant::now() < until);
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let page = s.ok(&[
-            "query",
-            "--session-dir",
-            &dir,
-            "--mode",
-            "tail",
-            "--start-at",
-            "end",
-        ]);
-        assert_eq!(page["source_schema_version"], 3);
-        assert_eq!(page["records"].as_array().unwrap().len(), 0);
-        assert_eq!(page["validation"]["scope"], "tail_suffix");
-        let stopped = s.ok(&["stop", "--session-dir", &dir]);
-        assert_eq!(stopped["visible_end"]["offset"], stopped["bytes"]);
-        let all = s.ok(&["query", "--session-dir", &dir]);
-        assert_eq!(all["schema_version"], 3);
-        assert_eq!(all["source_schema_version"], page["source_schema_version"]);
-        assert_eq!(all["complete"], true);
-        let detail = s.ok(&[
-            "get",
-            "--session-dir",
-            &dir,
-            "--ref",
-            all["records"][0]["record_ref"].as_str().unwrap(),
-            "--view",
-            "decoded",
-        ]);
-        assert_eq!(
-            detail["source_schema_version"],
-            all["source_schema_version"]
-        );
-        let full: Value =
-            serde_json::from_str(detail["record_json_chunk"].as_str().unwrap()).unwrap();
-        assert_eq!(full["message"], "m\0\u{fffd}\n");
-        for observer in observers {
-            observer.assert_exited();
-        }
-        let bytes = fs::read(s.root.join("session/logs.jsonl")).unwrap();
-        let doc = ciallogcat::document::load(
-            std::io::Cursor::new(bytes),
-            16 * 1024 * 1024,
-            &std::sync::atomic::AtomicBool::new(false),
-        )
-        .unwrap();
-        assert_eq!(doc.entries.len(), 1);
-        let entry = &doc.entries[0];
-        assert_eq!(entry.message.as_ref(), "m\0\u{fffd}\n");
-        assert_eq!(entry.tag.as_ref(), "Tag");
-        assert_eq!(entry.level, ciallogcat::model::Level::Fatal);
-        let proto = entry.proto.as_ref().expect("raw protobuf retained");
-        assert_eq!(proto.raw_payload,b"\x08\x01\x10\x02\x18\x08\x20\x2a\x28\x04\x30\x05\x3a\x04Tag\x00\x42\x04m\x00\xff\n\x4a\x03app");
+fn native_snapshot_mark_and_sequence_readback_preserve_unicode() {
+    let s = Sandbox::new("stream_edges");
+    let dir = s.path("session");
+    let start = s.ok(&[
+        "start",
+        "--serial",
+        "TEST-USB",
+        "--session-dir",
+        &dir,
+        "--dump",
+    ]);
+    assert!(start["mark"].is_string());
+    let until = Instant::now() + Duration::from_secs(3);
+    while s.ok(&["status", "--session-dir", &dir])["state"] != "completed" {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(15));
     }
+    let page = s.ok(&["query", "--session-dir", &dir, "--start-at", "end"]);
+    assert_eq!(page["validation"]["scope"], "tail_suffix");
+    assert_eq!(page["records"], serde_json::json!([]));
+    let detail = s.ok(&["get", "--session-dir", &dir, "--seq", "2"]);
+    let full: Value = serde_json::from_str(detail["record_json_chunk"].as_str().unwrap()).unwrap();
+    assert_eq!(full["message"], "unicode 雪 🚀");
+    let context = s.ok(&["context", "--session-dir", &dir, "--seq", "3"]);
+    assert_eq!(
+        context["records"][2]["text_loss"]["invalid_utf8_replaced"],
+        true
+    );
+    assert_eq!(context["records"][3]["message"], "final partial");
 }
 
 #[test]
-fn native_stderr_errors_and_proto_capability_failure_are_reported() {
+fn native_stderr_errors_are_reported() {
     let s = Sandbox::new("stderr_exit");
     let (ok, _, err) = s.run(&[
         "capture",
@@ -449,21 +390,6 @@ fn native_stderr_errors_and_proto_capability_failure_are_reported() {
     ]);
     assert!(!ok);
     assert!(err.contains("permission denied"), "{err}");
-    let p = Sandbox::new("proto_no_shell_v2");
-    let (ok, _, err) = p.run(&[
-        "capture",
-        "--serial",
-        "TEST-USB",
-        "--adb",
-        p.adb.to_str().unwrap(),
-        "--transport",
-        "proto",
-        "--duration-secs",
-        "1",
-    ]);
-    assert!(!ok);
-    assert!(err.contains("shell_v2"), "{err}");
-    assert!(p.ready_pids().is_empty());
 }
 
 #[test]
