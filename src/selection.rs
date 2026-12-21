@@ -1,13 +1,12 @@
 #[cfg(test)]
-use crate::log_store::LogStore;
+use ciallogcat::log_store::LogStore;
 use std::collections::BTreeSet;
 
-/// Indices refer to the retained store; ranges follow only filtered rows.
+/// Indices are absolute within the current view; ranges follow only filtered rows.
 #[derive(Default)]
 pub struct RowSelection {
     rows: BTreeSet<usize>,
     anchor: Option<usize>,
-    revision: u64,
 }
 
 impl RowSelection {
@@ -18,9 +17,6 @@ impl RowSelection {
         self.rows.is_empty()
     }
     pub fn clear(&mut self) {
-        if !self.rows.is_empty() || self.anchor.is_some() {
-            self.revision = self.revision.wrapping_add(1);
-        }
         self.rows.clear();
         self.anchor = None;
     }
@@ -30,18 +26,9 @@ impl RowSelection {
     pub fn last(&self) -> Option<usize> {
         self.rows.last().copied()
     }
-    pub fn revision(&self) -> u64 {
-        self.revision
-    }
-    pub fn rebase(&mut self, removed: usize) {
-        if removed != 0 && (!self.rows.is_empty() || self.anchor.is_some()) {
-            self.revision = self.revision.wrapping_add(1);
-        }
-        self.rows = std::mem::take(&mut self.rows)
-            .into_iter()
-            .filter_map(|index| index.checked_sub(removed))
-            .collect();
-        self.anchor = self.anchor.and_then(|index| index.checked_sub(removed));
+    pub fn discard_before(&mut self, base: usize) {
+        self.rows = self.rows.split_off(&base);
+        self.anchor = self.anchor.filter(|&i| i >= base);
     }
     pub fn retain_classified(&mut self, matches: &[usize], range: std::ops::Range<usize>) {
         // A suffix not yet classified by this generation is still selected.
@@ -52,9 +39,6 @@ impl RowSelection {
             .filter(|index| matches.binary_search(index).is_err())
             .copied()
             .collect();
-        if !excluded.is_empty() {
-            self.revision = self.revision.wrapping_add(1);
-        }
         for index in excluded {
             self.rows.remove(&index);
         }
@@ -63,7 +47,6 @@ impl RowSelection {
             .is_some_and(|index| range.contains(&index) && matches.binary_search(&index).is_err())
         {
             self.anchor = None;
-            self.revision = self.revision.wrapping_add(1);
         }
     }
     #[cfg(test)]
@@ -71,7 +54,6 @@ impl RowSelection {
         self.retain_classified(matches, 0..usize::MAX);
     }
     pub fn select_all(&mut self, matches: &[usize]) {
-        self.revision = self.revision.wrapping_add(1);
         self.rows = matches.iter().copied().collect();
         self.anchor = matches.first().copied();
     }
@@ -107,7 +89,6 @@ impl RowSelection {
             }
             self.anchor = Some(index);
         }
-        self.revision = self.revision.wrapping_add(1);
         true
     }
     #[cfg(test)]
@@ -202,15 +183,15 @@ mod tests {
         selection.select(&[0, 2, 4, 6, 8], 6, false, false);
         selection.select(&[0, 2, 4, 6, 8], 6, false, true); // toggled out, still anchor
         selection.select(&[0, 2, 4, 6, 8], 8, true, true);
-        selection.rebase(3);
-        assert_eq!(selection.anchor, Some(3));
-        selection.retain_classified(&[1], 0..2);
-        assert_eq!(selection.anchor, Some(3));
+        selection.discard_before(3);
+        assert_eq!(selection.anchor, Some(6));
+        selection.retain_classified(&[4], 3..5);
+        assert_eq!(selection.anchor, Some(6));
         let before = selection.rows.clone();
-        assert!(!selection.select(&[1], 1, true, false));
+        assert!(!selection.select(&[4], 4, true, false));
         assert_eq!(selection.rows, before);
-        selection.retain_classified(&[1, 5], 2..5);
+        selection.retain_classified(&[4, 8], 5..8);
         assert_eq!(selection.anchor, None);
-        assert_eq!(selection.rows, BTreeSet::from([5]));
+        assert_eq!(selection.rows, BTreeSet::from([8]));
     }
 }

@@ -1,212 +1,5 @@
 use super::*;
-use reading::{ContextView, RecordRef};
-
-impl CiallogcatApp {
-    pub(super) fn jump_to_incident(&mut self) {
-        if self.filter_pending || self.filter_dirty_since.is_some() {
-            return;
-        }
-        let Some(index) = self.entries.next_incident(self.selected) else {
-            self.copy_notice = Some(tr!(
-                "保留日志中没有匹配已知崩溃 / ANR 签名的记录；这不证明没有故障。"
-            ));
-            return;
-        };
-        self.leave_context();
-        self.show_context(index);
-        self.show_details = true;
-    }
-
-    pub(super) fn evidence_reference(&self, index: usize) -> Option<(String, String, String)> {
-        if index >= self.entries.len() {
-            return None;
-        }
-        let entry = &self.entries[index];
-        if let Some(identity) = entry.provenance {
-            return Some((
-                format!("seq #{} · segment {}", identity.seq, identity.segment),
-                format!("capture_session\nsession_id: {}\nseq: {}\nsegment: {}\nattempt: {}\nobserved_unix_ms: {}\n{}", identity.session_id, identity.seq, identity.segment, identity.attempt, identity.observed_unix_ms.map_or_else(|| "unknown".into(), |value| value.to_string()), tr!("点击复制 session_id / seq 引用")),
-                serde_json::json!({"identity_scope":"capture_session","session_id":identity.session_id,"seq":identity.seq}).to_string(),
-            ));
-        }
-        None
-    }
-
-    fn record_ref(&self, index: usize) -> RecordRef {
-        RecordRef {
-            epoch: self.log_epoch,
-            absolute: self.dropped_entries + index,
-            identity: self.entries[index].provenance,
-        }
-    }
-
-    fn resolve_ref(&self, reference: RecordRef) -> Option<usize> {
-        if reference.epoch != self.log_epoch {
-            return None;
-        }
-        let index = reference.absolute.checked_sub(self.dropped_entries)?;
-        (index < self.entries.len() && self.entries[index].provenance == reference.identity)
-            .then_some(index)
-    }
-
-    pub(super) fn reading_rows(&self) -> &[usize] {
-        self.context_view
-            .as_ref()
-            .map_or(&self.matches, |context| &context.rows)
-    }
-
-    pub(super) fn show_context(&mut self, index: usize) {
-        if index >= self.entries.len()
-            || self.context_view.is_some()
-            || self.filter_pending
-            || self.filter_dirty_since.is_some()
-        {
-            return;
-        }
-        let origin = self.record_ref(index);
-        let row = (self.table_scroll_offset / self.table_row_stride.max(1.0)).floor() as usize;
-        let viewport = self.matches.get(row).map(|&index| self.record_ref(index));
-        let rows =
-            (index.saturating_sub(50)..(index + 51).min(self.entries.len())).collect::<Vec<_>>();
-        self.selection.select(&rows, index, false, false);
-        self.context_view = Some(ContextView {
-            rows,
-            origin,
-            viewport,
-            fraction: self.table_scroll_offset % self.table_row_stride.max(1.0),
-            reveal_after_notice: true,
-        });
-        self.selected = Some(index);
-        self.follow_logs = false;
-        self.scroll_to_bottom = false;
-        self.scroll_to_selected = true;
-        self.restore_scroll_offset = None;
-    }
-
-    pub(super) fn leave_context(&mut self) {
-        let Some(context) = self.context_view.take() else {
-            return;
-        };
-        self.selection.clear();
-        self.selected = self
-            .resolve_ref(context.origin)
-            .filter(|index| self.matches.binary_search(index).is_ok());
-        if let Some(index) = self.selected {
-            self.selection.select(&self.matches, index, false, false);
-        } else {
-            self.copy_notice = Some(tr!("原日志已过期或不再匹配；已返回当前筛选结果。").to_owned());
-        }
-        self.restore_scroll_offset = context
-            .viewport
-            .and_then(|reference| self.resolve_ref(reference))
-            .and_then(|index| self.matches.binary_search(&index).ok())
-            .map(|position| position as f32 * self.table_row_stride + context.fraction);
-        if self.restore_scroll_offset.is_none() {
-            self.scroll_to_selected = self.selected.is_some();
-            if self.selected.is_none() {
-                self.restore_scroll_offset = Some(0.0);
-            }
-        }
-        self.follow_logs = false;
-        self.scroll_to_bottom = false;
-    }
-
-    pub(super) fn context_notice(&mut self, root_ui: &mut egui::Ui) {
-        let Some(context) = &self.context_view else {
-            return;
-        };
-        let count = context.rows.len();
-        let expired = self.resolve_ref(context.origin).is_none();
-        if context.reveal_after_notice {
-            // Details/context-menu can enter after this panel's position in the
-            // previous frame. Reveal again with the notice's final body height.
-            self.context_view.as_mut().unwrap().reveal_after_notice = false;
-            self.scroll_to_selected = true;
-        }
-        let mut leave = false;
-        egui::Panel::top("context_notice").show(root_ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                leave = ui.button(tr!("返回筛选位置")).clicked();
-                ui.label(tr!(
-                    "上下文 · %{count} 条 · 暂时显示前后各 50 条，不受筛选条件隐藏",
-                    count = count
-                ));
-                if expired {
-                    ui.label(tr!("原日志已过期"));
-                }
-            });
-        });
-        if leave {
-            self.leave_context();
-        }
-    }
-
-    pub(super) fn update_detail_hits(&mut self, message: &Arc<str>) {
-        if self.filter_progress.is_none_or(|progress| {
-            progress.generation != self.filter_generation || progress.log_epoch != self.log_epoch
-        }) || self.filter_dirty_since.is_some()
-            || self.active_filter.query.is_empty()
-        {
-            if self.detail_search.key.is_some() {
-                self.detail_search.reset();
-            }
-            return;
-        }
-        let key = (
-            self.active_filter.query.clone(),
-            self.active_filter.regex,
-            self.active_filter.case_sensitive,
-        );
-        let changed = self
-            .detail_search
-            .key
-            .as_ref()
-            .is_none_or(|(old_message, old_key)| {
-                !Arc::ptr_eq(message, old_message) || old_key != &key
-            });
-        if changed {
-            self.detail_search.reset();
-            if let Ok(Some(matcher)) = &self.incremental_matcher {
-                self.detail_search.generation = self
-                    .detail_search
-                    .worker
-                    .submit(Arc::clone(message), matcher.clone());
-                self.detail_search.key = Some((Arc::clone(message), key));
-                self.detail_search.pending = true;
-            }
-        }
-        if let Some(result) = self.detail_search.worker.take()
-            && result.generation == self.detail_search.generation
-        {
-            self.detail_search.hits = result.hits;
-            self.detail_search.capped = result.capped;
-            self.detail_search.pending = false;
-            self.detail_search.current = usize::MAX;
-        }
-    }
-
-    pub(super) fn move_detail_hit(&mut self, backwards: bool) {
-        if self.detail_search.hits.is_empty() {
-            return;
-        }
-        self.detail_search.current = if backwards {
-            if self.detail_search.current >= self.detail_search.hits.len() {
-                self.detail_search.hits.len() - 1
-            } else {
-                self.detail_search
-                    .current
-                    .checked_sub(1)
-                    .unwrap_or(self.detail_search.hits.len() - 1)
-            }
-        } else if self.detail_search.current < self.detail_search.hits.len() {
-            (self.detail_search.current + 1) % self.detail_search.hits.len()
-        } else {
-            0
-        };
-        self.detail_search.jump = true;
-    }
-}
-
+use std::ops::Range;
 /// Highlight only ranges intersecting this displayed segment. Matching always
 /// happens against the complete message, so anchors and cross-segment regexes
 /// retain the same meaning as filtering.
@@ -254,4 +47,200 @@ pub(super) fn detail_layout(
     }
     job.append(&text[cursor..], 0.0, base);
     job
+}
+
+pub fn segments(text: &str) -> Vec<Range<usize>> {
+    let mut rows = Vec::new();
+    let mut start = 0;
+    while start < text.len() {
+        let end = text.floor_char_boundary(start + 512);
+        let end = text[start..end].find('\n').map_or(end, |n| start + n + 1);
+        rows.push(start..end);
+        start = end;
+    }
+    rows
+}
+impl CiallogcatApp {
+    pub fn context(&mut self, i: usize) {
+        let v = &mut self.view;
+        if !(v.base..v.end()).contains(&i) || v.context.is_some() || v.filtering() {
+            return;
+        }
+        let stride = self.cfg.row_height + 6.0;
+        v.context = Some(reading::Context {
+            rows: (v.base.max(i.saturating_sub(50))..v.end().min(i + 51)).collect(),
+            origin: i,
+            top: v.matches.get((v.scroll / stride) as usize).copied(),
+            fraction: v.scroll % stride,
+        });
+        v.select(i, false, false);
+    }
+    pub fn leave_context(&mut self) {
+        let v = &mut self.view;
+        if let Some(c) = v.context.take() {
+            v.clear_selection();
+            if v.matches.binary_search(&c.origin).is_ok() {
+                v.select(c.origin, false, false);
+            } else {
+                self.notice = Some(tr!("原日志已过期或不再匹配；已返回当前筛选结果。"));
+            }
+            v.restore = c
+                .top
+                .and_then(|i| v.matches.binary_search(&i).ok())
+                .map(|r| r as f32 * (self.cfg.row_height + 6.0) + c.fraction);
+            v.reveal = v.restore.is_none();
+        }
+    }
+    pub fn incident(&mut self) {
+        let v = &self.view;
+        let selected = v.selected.map(|i| i - v.base);
+        if let Some(i) = v.entries.next_incident(selected) {
+            let absolute = i + v.base;
+            self.leave_context();
+            self.context(absolute);
+            self.cfg.show_details = true;
+            self.dirty();
+        } else {
+            self.notice = Some(tr!(
+                "保留日志中没有匹配已知崩溃 / ANR 签名的记录；这不证明没有故障。"
+            ));
+        }
+    }
+    pub fn details(&mut self, root: &mut egui::Ui) {
+        let Some(i) = self.view.selected.filter(|_| self.cfg.show_details) else {
+            return;
+        };
+        let e = self.view.entries[i - self.view.base].clone();
+        let maximum = (root.available_height() * 0.66).max(110.0);
+        egui::Panel::bottom("detail")
+            .resizable(true)
+            .default_size(186.0)
+            .size_range(110.0..=maximum)
+            .show(root, |ui| {
+                ui.horizontal_wrapped(|ui| self.detail_actions(ui, i, &e));
+                let mut meta = e.log_fields().map_or_else(
+                    || format!("[{}]", e.kind.label()),
+                    |f| {
+                        let source = match f.process_source {
+                            Some(model::ProcessSource::PsSnapshot) => tr!(" (ps 推测)"),
+                            Some(model::ProcessSource::LogLifecycle) => tr!(" (日志推断)"),
+                            None => String::new(),
+                        };
+                        format!(
+                            "{}  {}  {} / {}  {}{}  {}",
+                            f.time,
+                            f.level.short(),
+                            f.pid,
+                            f.tid,
+                            f.process_name(),
+                            source,
+                            f.tag
+                        )
+                    },
+                );
+                if let Some(loss) = &e.text_loss {
+                    if loss.truncated {
+                        meta += &tr!(" · 已截断");
+                    }
+                    if loss.invalid_utf8_replaced {
+                        meta += &tr!(" · 显示发生 UTF-8 替换");
+                    }
+                }
+                ui.add(egui::Label::new(RichText::new(&meta).monospace()).truncate())
+                    .on_hover_text(meta);
+                self.view.detail_text(ui, i, &e.message);
+            });
+    }
+
+    fn detail_actions(&mut self, ui: &mut egui::Ui, i: usize, e: &model::LogEntry) {
+        ui.strong(tr!("日志详情"));
+        let title = if self.view.context.is_some() {
+            tr!("返回筛选位置")
+        } else {
+            tr!("查看上下文")
+        };
+        if ui.button(title).clicked() {
+            self.action(Action::Context, ui.ctx());
+        }
+        if !self.view.hits.ranges.is_empty() {
+            for (title, back) in [("上一个", true), ("下一个", false)] {
+                if ui.small_button(tr!(title)).clicked() {
+                    self.action(Action::Hit(back), ui.ctx());
+                }
+            }
+            let hits = &self.view.hits;
+            let suffix = if hits.capped {
+                tr!("+（定位上限）")
+            } else {
+                String::new()
+            };
+            ui.label(format!(
+                "{} / {}{suffix}",
+                hits.current.map_or(0, |x| x + 1),
+                hits.ranges.len()
+            ));
+        }
+        if ui.button(tr!("复制")).clicked() {
+            self.copy_rows(ui.ctx(), Some(i));
+        }
+        if let Some(p) = e.provenance {
+            let label = format!("seq #{} · segment {}", p.seq, p.segment);
+            let hint = format!("{}\\n{}", json!(p), tr!("点击复制 session_id / seq 引用"));
+            if ui.link(label).on_hover_text(hint).clicked() {
+                let reference = json!({"identity_scope":"capture_session","session_id":p.session_id,"seq":p.seq});
+                self.view.copy.commit(ui.ctx(), reference.to_string());
+            }
+        }
+        if let Some(h) = ciallogcat::incident::classify(e) {
+            ui.strong(tr!(h.label())).on_hover_text(tr!(h.reason()));
+        }
+    }
+}
+impl View {
+    fn detail_text(&mut self, ui: &mut egui::Ui, i: usize, text: &str) {
+        let hits = &mut self.hits;
+        let rows = &self.segments;
+        if self.searching != Some(i) || rows.is_empty() {
+            return;
+        }
+        let line = ui.text_style_height(&TextStyle::Monospace);
+        let mut scroll = egui::ScrollArea::both()
+            .id_salt((self.epoch, i))
+            .auto_shrink([false, false]);
+        if std::mem::take(&mut hits.jump)
+            && let Some(hit) = hits.current.map(|n| &hits.ranges[n])
+        {
+            let row = rows
+                .partition_point(|r| r.end <= hit.start)
+                .min(rows.len() - 1);
+            let prefix = &text[rows[row].start..hit.start];
+            let x = ui.fonts_mut(|fonts| {
+                fonts
+                    .layout_no_wrap(prefix.into(), FontId::monospace(12.5), Color32::WHITE)
+                    .size()
+                    .x
+            });
+            scroll = scroll
+                .vertical_scroll_offset(row as f32 * (line + ui.spacing().item_spacing.y))
+                .horizontal_scroll_offset((x - ui.available_width() * 0.2).max(0.0));
+        }
+        scroll.show_rows(ui, line, rows.len(), |ui, visible| {
+            for r in &rows[visible] {
+                let chunk = text[r.clone()].trim_end_matches(['\r', '\n']);
+                let job = detail_layout(
+                    chunk,
+                    r.start,
+                    &hits.ranges,
+                    hits.current,
+                    ui.visuals().text_color(),
+                    ui.visuals().dark_mode,
+                );
+                ui.add(
+                    egui::Label::new(job)
+                        .wrap_mode(egui::TextWrapMode::Extend)
+                        .selectable(true),
+                );
+            }
+        });
+    }
 }

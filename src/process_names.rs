@@ -146,6 +146,9 @@ impl ProcessNames {
         self.ps_window = Some((observed_from, observed_until));
     }
 
+    pub fn sample(&self) -> &HashMap<u32, Arc<str>> {
+        &self.ps
+    }
     /// Drop the ps sample (failed, expired or invalidated) and keep lifecycle
     /// names, which do not depend on sampling.
     pub fn discard_ps(&mut self) {

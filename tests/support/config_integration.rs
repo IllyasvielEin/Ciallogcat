@@ -79,16 +79,19 @@ fn config_worker() {
         let original = br#"{"query":"obsolete settings must not load"}"#;
         fs::write(&old, original).unwrap();
         assert_eq!(config_path().unwrap(), root.join("ciallogcat/config.json"));
-        assert!(AppConfig::load().query.is_empty());
+        assert!(AppConfig::load().filter.query.is_empty());
         assert!(!root.join("ciallogcat").exists());
         let config = AppConfig {
-            query: "current settings".into(),
+            filter: FilterSpec {
+                query: "current settings".into(),
+                ..Default::default()
+            },
             ..AppConfig::default()
         };
         config.save().unwrap();
-        assert_eq!(AppConfig::load().query, "current settings");
+        assert_eq!(AppConfig::load().filter.query, "current settings");
         fs::write(config_path().unwrap(), b"malformed").unwrap();
-        assert!(AppConfig::load().query.is_empty());
+        assert!(AppConfig::load().filter.query.is_empty());
         assert_eq!(fs::read(&old).unwrap(), original);
         return;
     }
@@ -96,9 +99,12 @@ fn config_worker() {
     assert_eq!(config_path().unwrap(), config_dir.join("config.json"));
     assert!(!config_dir.exists());
     let config = AppConfig {
-        query: "isolated config café 雪".into(),
+        filter: FilterSpec {
+            query: "isolated config café 雪".into(),
+            ..Default::default()
+        },
         ..AppConfig::default()
     };
     config.save().unwrap();
-    assert_eq!(AppConfig::load().query, config.query);
+    assert_eq!(AppConfig::load().filter.query, config.filter.query);
 }

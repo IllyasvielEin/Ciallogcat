@@ -277,20 +277,6 @@ impl LogEntry {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-pub struct SavedFilter {
-    pub name: String,
-    pub package: String,
-    #[serde(default)]
-    pub tag_include: String,
-    #[serde(default)]
-    pub tag_exclude: String,
-    pub min_level: Level,
-    pub query: String,
-    pub regex: bool,
-    pub case_sensitive: bool,
-}
-
 /// Whether a process name belongs to a package: the main process, any
 /// `package:suffix` process (services, isolated/sandboxed renderers) and the
 /// Android 10+ app zygote `package_zygote`. A name is a hint, not ownership.

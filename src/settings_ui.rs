@@ -1,228 +1,195 @@
-//! Settings dialog: long-lived preferences moved out of the toolbar menus.
-//!
-//! Appearance and reading preferences apply immediately and are saved with the
-//! usual debounce. The memory budget keeps its explicit draft/apply flow because
-//! lowering it irreversibly trims retained logs.
+//! Appearance and reading changes apply immediately. Memory changes require Apply.
 use super::*;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Page {
-    Appearance,
-    Reading,
-    Memory,
-}
-
-impl Page {
-    const ALL: [Self; 3] = [Self::Appearance, Self::Reading, Self::Memory];
-
-    fn label(self) -> String {
-        match self {
-            Self::Appearance => tr!("外观"),
-            Self::Reading => tr!("日志阅读"),
-            Self::Memory => tr!("内存"),
-        }
-    }
-}
-
-const BODY_HEIGHT: f32 = 300.0;
-const ROW_HEIGHT_PRESETS: [(&str, f32); 3] = [("紧凑", 22.0), ("标准", 25.0), ("宽松", 30.0)];
-
 impl CiallogcatApp {
-    pub(super) fn open_settings(&mut self, page: Option<Page>) {
-        if let Some(page) = page {
-            self.settings_page = page;
+    pub fn dialogs(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = self.dialog else { return };
+        let modal = egui::Modal::new(egui::Id::new("app_dialog")).show(ctx, |ui| {
+            ui.set_width(ctx.content_rect().width().min(600.0) - 32.0);
+            let mut cancel = tr!("取消");
+            match dialog {
+                Dialog::Settings => {
+                    self.settings(ui);
+                    cancel = tr!("关闭");
+                }
+                Dialog::Help => {
+                    ui.heading(tr!("键盘快捷键"));
+                    egui::Grid::new("shortcuts")
+                        .striped(true)
+                        .spacing([18.0, 2.0])
+                        .show(ui, |ui| {
+                            for &(k, v) in SHORTCUTS {
+                                ui.monospace(tr!(k));
+                                ui.label(tr!(v));
+                                ui.end_row();
+                            }
+                        });
+                    ui.label(tr!("输入框聚焦时，方向键与快捷键优先用于编辑。"));
+                    cancel = tr!("关闭");
+                    if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F1)) {
+                        self.dialog = None;
+                    }
+                }
+                Dialog::Diagnostics => {
+                    self.diagnostics_ui(ui);
+                    cancel = tr!("关闭");
+                }
+                Dialog::Clear => {
+                    ui.heading(tr!("清空本地保留日志？"));
+                    ui.label(if let Some(serial) = &self.switching {
+                        tr!("切换到 %{serial} 会清空当前本地保留日志。", serial = serial)
+                    } else {
+                        tr!("清空所有本地保留日志，确认后无法恢复。采集状态不变。")
+                    });
+                    ui.label(tr!("不会清空设备上的日志，也不会重新补回这些历史记录。"));
+                    if ui.button(tr!("清空并继续")).clicked() {
+                        if let Some(serial) = self.switching.take() {
+                            self.switch(serial);
+                        } else {
+                            self.clear();
+                        }
+                        self.dialog = None;
+                    }
+                }
+                Dialog::SaveFilter => {
+                    ui.heading(tr!("保存筛选方案"));
+                    let edit = ui.add(
+                        egui::TextEdit::singleline(&mut self.preset)
+                            .hint_text(tr!("例如：网络失败")),
+                    );
+                    if self.focus_input {
+                        edit.request_focus();
+                        self.focus_input = false;
+                    }
+                    let name = self.preset.trim();
+                    if !name.is_empty()
+                        && (ui.button(tr!("保存")).clicked()
+                            || edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                    {
+                        self.cfg.saved_filters.retain(|p| p.name != name);
+                        self.cfg.saved_filters.push(SavedFilter {
+                            name: name.into(),
+                            filter: self.cfg.filter.clone(),
+                        });
+                        self.dirty();
+                        self.dialog = None;
+                    }
+                }
+                Dialog::Path(op) => self.file_modal(ui, op),
+                Dialog::Replace => self.replace_modal(ui),
+            }
+            if ui.button(cancel).clicked() {
+                ui.close();
+            }
+        });
+        if modal.should_close() && self.dialog == Some(dialog) {
+            if matches!(dialog, Dialog::Replace | Dialog::Path(_)) {
+                self.files.cancel();
+            }
+            self.switching = None;
+            self.dialog = None;
         }
-        self.memory_limit_draft = None;
-        self.show_settings = true;
     }
-
-    fn close_settings(&mut self) {
-        self.show_settings = false;
-        self.memory_limit_draft = None;
-    }
-
-    /// Resolve the effective palette; "follow system" can change between frames.
-    pub(super) fn sync_theme(&mut self, ctx: &egui::Context) {
-        self.dark = match self.theme {
-            ThemeChoice::System => ctx.theme() == egui::Theme::Dark,
-            ThemeChoice::Dark => true,
-            ThemeChoice::Light => false,
-        };
-    }
-
-    fn set_theme(&mut self, ctx: &egui::Context, theme: ThemeChoice) {
-        if self.theme == theme {
+    pub fn apply_budget(&mut self) {
+        let limit = self.draft.clamp(16, 4096);
+        if self.files.opened.is_some() && self.view.entries.memory_bytes() > limit * MIB {
+            self.notice = Some(tr!(
+                "当前文件超出此预算；请先关闭文件。离线文件不会被静默裁剪。"
+            ));
             return;
         }
-        self.theme = theme;
-        apply_theme(ctx, theme);
-        self.sync_theme(ctx);
-        self.mark_config_dirty();
+        self.cfg.memory_limit_mib = limit;
+        self.trim();
+        self.view.matches.shrink_to_fit();
+        self.dirty();
     }
-
-    pub(super) fn settings_dialog(&mut self, ctx: &egui::Context) {
-        let mut close =
-            ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-        let mut theme = self.theme;
-        let mut language = self.language;
-        let response = egui::Modal::new(egui::Id::new("settings_dialog")).show(ctx, |ui| {
-            ui.set_width(560.0);
-            ui.heading(tr!("设置"));
-            ui.add_space(6.0);
-            // Fixed body box: a vertical separator fills the available height,
-            // so an unbounded row would grow the modal on every frame.
-            ui.allocate_ui_with_layout(
-                egui::vec2(560.0, BODY_HEIGHT),
-                Layout::left_to_right(Align::Min),
-                |ui| {
-                    ui.set_height(BODY_HEIGHT);
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(112.0, BODY_HEIGHT),
-                        Layout::top_down_justified(Align::Min),
-                        |ui| {
-                            for page in Page::ALL {
-                                if ui
-                                    .selectable_label(self.settings_page == page, page.label())
-                                    .clicked()
-                                {
-                                    self.settings_page = page;
-                                }
-                            }
-                        },
-                    );
-                    ui.separator();
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(ui.available_width(), BODY_HEIGHT),
-                        Layout::top_down(Align::Min),
-                        |ui| match self.settings_page {
-                            Page::Appearance => appearance_page(ui, &mut language, &mut theme),
-                            Page::Reading => self.reading_page(ui),
-                            Page::Memory => self.memory_page(ui),
-                        },
-                    );
-                },
-            );
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui
-                    .add(egui::Button::new(tr!("键盘快捷键…")).shortcut_text("F1"))
-                    .clicked()
-                {
-                    self.show_shortcuts = true;
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    close |= ui.button(tr!("关闭")).clicked();
-                });
-            });
-        });
-        self.set_theme(ctx, theme);
-        if language != self.language {
-            self.language = language;
-            i18n::set(language);
-            self.mark_config_dirty();
-        }
-        if self.settings_page != Page::Memory {
-            self.memory_limit_draft = None;
-        }
-        // Opening shortcut help draws over Settings; its backdrop is not ours.
-        if close || (response.should_close() && !self.show_shortcuts) {
-            self.close_settings();
-        }
-    }
-
-    fn reading_page(&mut self, ui: &mut egui::Ui) {
-        if ui
-            .checkbox(&mut self.show_details, tr!("选中时显示详情"))
-            .changed()
-        {
-            self.mark_config_dirty();
-        }
-        ui.add_space(10.0);
-        ui.label(RichText::new(tr!("日志行高")).strong());
+    fn settings(&mut self, ui: &mut egui::Ui) {
+        ui.heading(tr!("设置"));
         ui.horizontal(|ui| {
-            for (label, height) in ROW_HEIGHT_PRESETS {
-                if ui
-                    .selectable_label((self.row_height - height).abs() < 0.5, tr!(label))
-                    .clicked()
-                {
-                    self.row_height = height;
-                    self.mark_config_dirty();
-                }
+            for (i, name) in ["外观", "日志阅读", "内存"].iter().enumerate() {
+                ui.selectable_value(&mut self.page, i, tr!(*name));
             }
         });
-        if ui
-            .add(egui::Slider::new(&mut self.row_height, 21.0..=34.0).suffix(" px"))
-            .changed()
-        {
-            self.mark_config_dirty();
-        }
-    }
-
-    fn memory_page(&mut self, ui: &mut egui::Ui) {
-        let mut draft = self.memory_limit_draft.unwrap_or(self.memory_limit_mib);
-        let value = ui
-            .horizontal(|ui| {
+        ui.separator();
+        ui.set_min_height(300.0);
+        match self.page {
+            0 => {
+                let mut lang = self.cfg.language();
+                let mut theme = self.cfg.theme_choice();
+                ui.label(tr!("语言 / Language"));
+                ui.horizontal(|ui| {
+                    for l in Language::ALL {
+                        ui.selectable_value(&mut lang, l, l.native_name());
+                    }
+                });
+                ui.label(tr!("主题"));
+                ui.horizontal(|ui| {
+                    for (key, label) in [
+                        (ThemeChoice::System, "跟随系统"),
+                        (ThemeChoice::Dark, "深色"),
+                        (ThemeChoice::Light, "浅色"),
+                    ] {
+                        ui.selectable_value(&mut theme, key, tr!(label));
+                    }
+                });
+                if lang != self.cfg.language() || theme != self.cfg.theme_choice() {
+                    self.cfg.theme = Some(theme);
+                    self.cfg.language = Some(lang);
+                    i18n::set(lang);
+                    apply_theme(ui.ctx(), theme);
+                    self.dirty();
+                }
+            }
+            1 => {
+                let old = (self.cfg.row_height, self.cfg.show_details);
+                ui.checkbox(&mut self.cfg.show_details, tr!("选中时显示详情"));
+                ui.label(tr!("日志行高"));
+                ui.horizontal(|ui| {
+                    for (label, h) in [("紧凑", 22.0), ("标准", 25.0), ("宽松", 30.0)] {
+                        ui.selectable_value(&mut self.cfg.row_height, h, tr!(label));
+                    }
+                });
+                ui.add(egui::Slider::new(&mut self.cfg.row_height, 21.0..=34.0).suffix(" px"));
+                if old != (self.cfg.row_height, self.cfg.show_details) {
+                    self.view.reveal = true;
+                    self.dirty();
+                }
+            }
+            _ => {
                 ui.label(tr!("日志内存预算"));
-                ui.add(
-                    egui::DragValue::new(&mut draft)
+                let input = ui.add(
+                    egui::DragValue::new(&mut self.draft)
                         .range(16..=4096)
                         .suffix(" MiB"),
-                )
-            })
-            .inner;
-        self.memory_limit_draft = Some(draft);
-        ui.add(
-            egui::Label::new(tr!("仅估算保留日志；不含快照、队列、剪贴板及进程总内存。")).wrap(),
-        );
-        ui.label(
-            RichText::new(tr!(
-                "当前保留 ≈ %{used} MiB",
-                used = self.entries.memory_bytes() as f64 / MIB as f64 : {:.1}
-            ))
-            .weak(),
-        );
-        if self.entries.memory_bytes() > memory_budget_bytes(draft) {
-            ui.colored_label(
-                budget_warning_color(ui.visuals()),
-                tr!("应用后立即移除最旧日志，降至预算约 90%；无法撤销。"),
-            );
+                );
+                ui.label(tr!("仅估算保留日志；不含快照、队列、剪贴板及进程总内存。"));
+                let used = self.view.entries.memory_bytes();
+                ui.label(tr!("当前保留 ≈ %{used} MiB",used=used as f64/MIB as f64 : {:.1}));
+                if used > self.draft * MIB {
+                    let warning = if self.files.opened.is_some() {
+                        tr!("当前文件超出此预算；请先关闭文件。离线文件不会被静默裁剪。")
+                    } else {
+                        tr!("应用后立即移除最旧日志，降至预算约 90%；无法撤销。")
+                    };
+                    ui.colored_label(ui.visuals().warn_fg_color, warning);
+                }
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            self.draft != self.cfg.memory_limit_mib,
+                            egui::Button::new(tr!("应用预算")),
+                        )
+                        .clicked()
+                    {
+                        self.apply_budget();
+                    }
+                    if ui.button(tr!("取消修改")).clicked() {
+                        ui.data_mut(|d| d.remove_temp::<String>(input.id));
+                        input.surrender_focus();
+                        self.draft = self.cfg.memory_limit_mib;
+                    }
+                });
+            }
         }
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(
-                    draft != self.memory_limit_mib,
-                    egui::Button::new(tr!("应用预算")),
-                )
-                .clicked()
-            {
-                self.apply_memory_budget(draft);
-                self.memory_limit_draft = None;
-            }
-            if ui.button(tr!("取消修改")).clicked() {
-                // Discard an in-progress text edit too; otherwise losing focus
-                // next frame would write the cancelled number back.
-                ui.data_mut(|data| data.remove_temp::<String>(value.id));
-                ui.memory_mut(|memory| memory.surrender_focus(value.id));
-                self.memory_limit_draft = None;
-            }
-        });
     }
-}
-
-fn appearance_page(ui: &mut egui::Ui, language: &mut Language, theme: &mut ThemeChoice) {
-    // Bilingual label: findable whichever language is currently shown.
-    ui.label(RichText::new(tr!("语言 / Language")).strong());
-    ui.horizontal(|ui| {
-        for option in Language::ALL {
-            ui.selectable_value(language, option, option.native_name());
-        }
-    });
-    ui.add_space(10.0);
-    ui.label(RichText::new(tr!("主题")).strong());
-    ui.horizontal(|ui| {
-        ui.selectable_value(theme, ThemeChoice::System, tr!("跟随系统"));
-        ui.selectable_value(theme, ThemeChoice::Dark, tr!("深色"));
-        ui.selectable_value(theme, ThemeChoice::Light, tr!("浅色"));
-    });
-    ui.label(RichText::new(tr!("跟随系统时，随操作系统的深浅色设置即时切换。")).weak());
 }

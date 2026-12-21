@@ -6,7 +6,14 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::i18n::Language;
-use crate::model::{Level, LogBuffer, SavedFilter};
+use ciallogcat::{filter::FilterSpec, model::LogBuffer};
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedFilter {
+    pub name: String,
+    #[serde(flatten)]
+    pub filter: FilterSpec,
+}
 
 #[cfg(not(target_os = "windows"))]
 const APP_DIR: &str = "ciallogcat";
@@ -25,13 +32,9 @@ pub enum ThemeChoice {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct AppConfig {
-    pub package: String,
-    pub tag_include: String,
-    pub tag_exclude: String,
-    pub min_level: Level,
-    pub query: String,
-    pub use_regex: bool,
-    pub case_sensitive: bool,
+    #[serde(flatten)]
+    pub filter: FilterSpec,
+    pub adb_path: String,
     pub dark: bool,
     pub theme: Option<ThemeChoice>,
     /// `None` only for configs written before the setting existed.
@@ -48,13 +51,8 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            package: String::new(),
-            tag_include: String::new(),
-            tag_exclude: String::new(),
-            min_level: Level::Verbose,
-            query: String::new(),
-            use_regex: false,
-            case_sensitive: false,
+            filter: FilterSpec::default(),
+            adb_path: String::new(),
             dark: true,
             theme: None,
             language: None,
@@ -158,13 +156,15 @@ mod tests {
         };
         config.saved_filters.push(SavedFilter {
             name: "Network".to_owned(),
-            package: "com.example.app".to_owned(),
-            tag_include: "Network".to_owned(),
-            tag_exclude: "Noise".to_owned(),
-            min_level: Level::Debug,
-            query: "timeout|failed".to_owned(),
-            regex: true,
-            case_sensitive: false,
+            filter: FilterSpec {
+                package: "com.example.app".to_owned(),
+                tag_include: "Network".to_owned(),
+                tag_exclude: "Noise".to_owned(),
+                min_level: crate::model::Level::Debug,
+                query: "timeout|failed".to_owned(),
+                regex: true,
+                case_sensitive: false,
+            },
         });
 
         let encoded = serde_json::to_string(&config).unwrap();
@@ -177,13 +177,14 @@ mod tests {
 
     #[test]
     fn partial_preferences_use_defaults_for_unspecified_settings() {
-        let config: AppConfig = serde_json::from_str(r#"{"dark":false}"#).unwrap();
+        let config: AppConfig = serde_json::from_str(r#"{"dark":false,"use_regex":true}"#).unwrap();
+        assert!(config.filter.regex);
         assert_eq!(config.memory_limit_mib, 300);
         assert!(config.filter_history.is_empty());
         assert_eq!(config.buffers, LogBuffer::defaults());
-        assert!(config.tag_include.is_empty() && config.tag_exclude.is_empty());
+        assert!(config.filter.tag_include.is_empty() && config.filter.tag_exclude.is_empty());
         let filter: SavedFilter = serde_json::from_str(r#"{"name":"partial","package":"","min_level":"Info","query":"","regex":false,"case_sensitive":false}"#).unwrap();
-        assert!(filter.tag_include.is_empty() && filter.tag_exclude.is_empty());
+        assert!(filter.filter.tag_include.is_empty() && filter.filter.tag_exclude.is_empty());
     }
 
     #[test]

@@ -16,7 +16,9 @@
 //! currently times out in wgpu; use the CPU default there.
 use super::*;
 use egui_kittest::Harness;
+use model::LogEntry;
 use std::path::PathBuf;
+use ui_test_support::append;
 
 fn output_dir() -> PathBuf {
     std::env::var_os("CIALLOGCAT_SNAPSHOT_DIR")
@@ -114,9 +116,10 @@ fn populated_app(cc: &eframe::CreationContext<'_>, dark: bool, rows: usize) -> C
             message,
         );
         entry.process = Some(Arc::from(process));
-        app.append_entry(entry);
+        entry.process_source = Some(model::ProcessSource::PsSnapshot);
+        append(&mut app, entry);
     }
-    app.follow_logs = false;
+    app.view.follow = false;
     app
 }
 
@@ -158,7 +161,7 @@ fn settle(harness: &mut Harness<'_, CiallogcatApp>) {
     for _ in 0..200 {
         harness.step();
         let app = harness.state();
-        if !app.filter_pending && app.filter_dirty_since.is_none() {
+        if !app.view.busy() {
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -181,7 +184,7 @@ fn render(scene: &Scene) {
         .build_eframe(|cc| populated_app(cc, dark, rows));
     settle(&mut harness);
     (scene.setup)(harness.state_mut());
-    harness.state_mut().queue_filter();
+    harness.state_mut().view.schedule(Duration::ZERO);
     settle(&mut harness);
     let image = harness.render().expect("offscreen render");
     let dir = output_dir();
@@ -227,11 +230,7 @@ fn ui_snapshots() {
             dark: true,
             rows: 400,
             setup: |app| {
-                let index = 8;
-                app.selection
-                    .select(&(0..400).collect::<Vec<_>>(), index, false, false);
-                app.selected = Some(index);
-                app.scroll_to_selected = true;
+                app.view.select(8, false, false);
             },
         },
         Scene {
@@ -240,9 +239,9 @@ fn ui_snapshots() {
             dark: true,
             rows: 400,
             setup: |app| {
-                app.package = "com.example.shop".to_owned();
-                app.query = "payment".to_owned();
-                app.min_level = Level::Warn;
+                app.cfg.filter.package = "com.example.shop".into();
+                app.cfg.filter.query = "payment".into();
+                app.cfg.filter.min_level = Level::Warn;
             },
         },
         Scene {
@@ -250,21 +249,24 @@ fn ui_snapshots() {
             size: (900.0, 560.0),
             dark: true,
             rows: 400,
-            setup: |app| app.show_shortcuts = true,
+            setup: |app| app.dialog = Some(Dialog::Help),
         },
         Scene {
             name: "settings-appearance-compact-dark",
             size: (900.0, 560.0),
             dark: true,
             rows: 400,
-            setup: |app| app.open_settings(Some(super::settings_ui::Page::Appearance)),
+            setup: |app| app.dialog = Some(Dialog::Settings),
         },
         Scene {
             name: "settings-reading-light",
             size: (1280.0, 820.0),
             dark: false,
             rows: 400,
-            setup: |app| app.open_settings(Some(super::settings_ui::Page::Reading)),
+            setup: |app| {
+                app.page = 1;
+                app.dialog = Some(Dialog::Settings);
+            },
         },
         Scene {
             name: "settings-memory-warning-compact-dark",
@@ -272,11 +274,12 @@ fn ui_snapshots() {
             dark: true,
             rows: 400,
             setup: |app| {
-                app.open_settings(Some(super::settings_ui::Page::Memory));
+                app.page = 2;
+                app.dialog = Some(Dialog::Settings);
                 for _ in 0..144 {
-                    app.append_entry(LogEntry::marker("x".repeat(128 * 1024)));
+                    append(app, LogEntry::marker("x".repeat(128 * 1024)));
                 }
-                app.memory_limit_draft = Some(16);
+                app.draft = 16;
             },
         },
         Scene {
@@ -285,8 +288,9 @@ fn ui_snapshots() {
             dark: true,
             rows: 400,
             setup: |app| {
-                app.language = Language::En;
-                app.follow_logs = true;
+                app.cfg.language = Some(Language::En);
+                app.view.follow = true;
+                app.view.reveal = true;
             },
         },
         Scene {
@@ -295,12 +299,8 @@ fn ui_snapshots() {
             dark: false,
             rows: 400,
             setup: |app| {
-                app.language = Language::En;
-                app.follow_logs = true;
-                let index = 8;
-                app.selection
-                    .select(&(0..400).collect::<Vec<_>>(), index, false, false);
-                app.selected = Some(index);
+                app.cfg.language = Some(Language::En);
+                app.view.select(8, false, false);
             },
         },
         Scene {
@@ -309,8 +309,8 @@ fn ui_snapshots() {
             dark: true,
             rows: 400,
             setup: |app| {
-                app.language = Language::En;
-                app.open_settings(Some(super::settings_ui::Page::Appearance));
+                app.cfg.language = Some(Language::En);
+                app.dialog = Some(Dialog::Settings);
             },
         },
     ];

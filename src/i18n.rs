@@ -95,13 +95,15 @@ mod tests {
 
     /// Every module whose Chinese literals are shown through `tr!`, either
     /// directly or as table/label keys translated at the call site.
-    const SOURCES: [(&str, &str); 11] = [
+    const SOURCES: [(&str, &str); 13] = [
         ("main.rs", include_str!("main.rs")),
         ("file_ui.rs", include_str!("file_ui.rs")),
         ("diagnostics_ui.rs", include_str!("diagnostics_ui.rs")),
         ("settings_ui.rs", include_str!("settings_ui.rs")),
         ("capture_ui.rs", include_str!("capture_ui.rs")),
         ("reading_ui.rs", include_str!("reading_ui.rs")),
+        ("reading.rs", include_str!("reading.rs")),
+        ("log_table_ui.rs", include_str!("log_table_ui.rs")),
         ("copy.rs", include_str!("copy.rs")),
         ("i18n.rs", include_str!("i18n.rs")),
         ("process_watch.rs", include_str!("process_watch.rs")),
@@ -170,7 +172,16 @@ mod tests {
     #[test]
     fn every_ui_string_has_both_translations_and_matching_placeholders() {
         let used = source_keys();
-        assert!(used.len() > 250, "source scan found only {}", used.len());
+        for key in [
+            "开始采集",
+            "清空本地保留日志？",
+            "查看上下文",
+            "复制完整日志",
+            "只读设备诊断",
+            "打开日志文件",
+        ] {
+            assert!(used.contains(key), "source scan missed {key}");
+        }
         for key in &used {
             let english = crate::_rust_i18n_try_translate("en", key)
                 .unwrap_or_else(|| panic!("missing en: {key:?}"));
