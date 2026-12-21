@@ -684,6 +684,7 @@ dependencies = [
  "jiff",
  "regex",
  "regex-syntax",
+ "same-file",
  "serde",
  "serde_json",
  "tempfile",

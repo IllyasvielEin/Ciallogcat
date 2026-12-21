@@ -13,34 +13,8 @@ pub(super) fn stale() -> Error {
 }
 
 pub(in crate::cli) fn identity(file: &File) -> io::Result<u64> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let m = file.metadata()?;
-        Ok(hash((m.dev(), m.ino())))
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
-        };
-        let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
-        // SAFETY: the owned handle is live and the OS initializes the output on success.
-        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let info = unsafe { info.assume_init() };
-        Ok(hash((
-            info.dwVolumeSerialNumber,
-            info.nFileIndexHigh,
-            info.nFileIndexLow,
-        )))
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        Ok(hash(file.metadata()?.created()?))
-    }
+    // Use the opened handle throughout, even if the path is replaced.
+    same_file::Handle::from_file(file.try_clone()?).map(hash)
 }
 
 pub(super) struct Source {

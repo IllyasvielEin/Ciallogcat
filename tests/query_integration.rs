@@ -102,11 +102,27 @@ fn hostile_or_replaced_sources_cannot_reuse_old_positions() {
         assert_eq!(fail(&file, invalid), "invalid_cursor");
     }
     let other = s.path("copy");
-    fs::copy(&file, &other).unwrap();
+    let indexed = ["query", "--file", &file, "--index", "--pid=43"];
+    let old = s.ok(&indexed);
+    assert_eq!(old["scan"]["indexed"], true);
+    assert!(seqs(&old).is_empty());
+    let mut replacement = rows.clone();
+    replacement[1]["pid"] = 43.into();
+    // Keep length, timestamps, path, header and sequence range identical.
+    // The new file handle is the only reliable indicator of replacement.
+    fs::write(&other, archive(&replacement, true)).unwrap();
+    let before = fs::metadata(&file).unwrap();
+    let copy = fs::File::options().write(true).open(&other).unwrap();
+    copy.set_modified(before.modified().unwrap()).unwrap();
+    assert_eq!(copy.metadata().unwrap().len(), before.len());
+    drop(copy);
     assert_eq!(fail(other.to_str().unwrap(), token), "stale_cursor");
     fs::remove_file(&file).unwrap();
     fs::rename(other, &file).unwrap();
     assert_eq!(fail(&file, token), "stale_cursor");
+    let new = s.ok(&indexed);
+    assert_eq!(new["scan"]["indexed"], false);
+    assert_eq!(seqs(&new), [2]);
     assert_eq!(
         s.fail(&["query", "--file", &file, "--cursor", token, "--query=x"]),
         "cursor_mismatch"
