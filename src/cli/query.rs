@@ -36,40 +36,22 @@ struct Budget {
 }
 impl Budget {
     fn parse(a: &mut Args, cmd: &str) -> Result<Self> {
-        let fields = if matches!(cmd, "query" | "context")
+        const FIELDS: &str = "seq,level,tag,message,pid,tid,time,observed_unix_ms,kind,process,\
+            process_source,text_loss,message_bytes,preview_truncated,segment,attempt";
+        let mut fields = Vec::new();
+        if matches!(cmd, "query" | "context")
             && let Some(list) = a.take("fields")
         {
-            let fields: Vec<_> = list.split(',').map(|s| s.trim().to_owned()).collect();
-            for (i, k) in fields.iter().enumerate() {
-                if fields[..i].contains(k) {
-                    return Err(usage(format!("duplicate field {k}")));
+            for key in list.split(',').map(str::trim) {
+                if !FIELDS.split(',').any(|k| k == key) {
+                    return Err(usage(format!("unknown field {key}")));
                 }
-                if !matches!(
-                    &**k,
-                    "seq"
-                        | "level"
-                        | "tag"
-                        | "message"
-                        | "pid"
-                        | "tid"
-                        | "time"
-                        | "observed_unix_ms"
-                        | "kind"
-                        | "process"
-                        | "process_source"
-                        | "text_loss"
-                        | "message_bytes"
-                        | "preview_truncated"
-                        | "segment"
-                        | "attempt"
-                ) {
-                    return Err(usage(format!("unknown field {k}")));
+                if fields.iter().any(|k| k == key) {
+                    return Err(usage(format!("duplicate field {key}")));
                 }
+                fields.push(key.to_owned());
             }
-            fields
-        } else {
-            Vec::new()
-        };
+        }
         Ok(Self {
             response: a.number("max-response-bytes", 65536, 8192, 1048576)? as usize,
             records: a.number("max-scan-records", 100000, 1, 1000000)?,
@@ -148,7 +130,10 @@ fn get(mut src: Source, seq: u64, mut a: Args) -> Result<()> {
     let offset = a.number("text-offset", 0, 0, document::MAX_RECORD_BYTES)? as usize;
     let cap = a.number("max-response-bytes", 65536, 8192, 1048576)? as usize;
     a.done()?;
-    src.find(seq)?;
+    let (_, _, entry) = src.find(seq)?;
+    if view == "decoded" {
+        document::encode_record(&mut src.line, &src.header, &entry)?;
+    }
     let raw = std::str::from_utf8(&src.line)
         .map_err(invalid)?
         .trim_end_matches('\n');

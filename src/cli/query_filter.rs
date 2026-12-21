@@ -140,7 +140,11 @@ fn parse_time(s: &str, anchor: u64) -> Result<i128> {
             return Ok(anchor as i128 * 1_000_000 - age);
         }
     }
-    let shape=Regex::new(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-5][0-9](\.[0-9]{1,9})?([Zz]|[+-]([01][0-9]|2[0-3]):[0-5][0-9])$").unwrap();
+    let shape = Regex::new(
+        r"(?x) ^ [0-9]{4}-[0-9]{2}-[0-9]{2} [Tt] [0-9]{2}:[0-9]{2}:[0-5][0-9]
+        (\.[0-9]{1,9})? ([Zz]|[+-]([01][0-9]|2[0-3]):[0-5][0-9]) $",
+    )
+    .unwrap();
     if !shape.is_match(s) || s.starts_with("0000") || s.ends_with("-00:00") {
         return Err(bad());
     }

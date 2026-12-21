@@ -28,29 +28,25 @@ impl Cursor {
         }
     }
     pub fn token(&self) -> String {
-        let mut token = if self.suffix {
-            "m"
-        } else if self.tail {
-            "t"
-        } else {
-            "s"
-        }
-        .to_owned();
-        for n in [
-            self.id,
-            self.end.offset,
-            self.end.seq,
-            self.count,
-            self.at.offset,
-            self.at.seq,
-            self.seen,
-            self.filter,
-            self.anchor,
-        ] {
-            use std::fmt::Write;
-            write!(token, ".{n:x}").unwrap();
-        }
-        token
+        let mode = match (self.tail, self.suffix) {
+            (_, true) => "m",
+            (true, false) => "t",
+            _ => "s",
+        };
+        let Self {
+            id,
+            end,
+            count,
+            at,
+            seen,
+            filter,
+            anchor,
+            ..
+        } = self;
+        format!(
+            "{mode}.{id:x}.{:x}.{:x}.{count:x}.{:x}.{:x}.{seen:x}.{filter:x}.{anchor:x}",
+            end.offset, end.seq, at.offset, at.seq
+        )
     }
     pub fn parse(s: &str) -> Result<Self> {
         let bad = || {
@@ -60,38 +56,34 @@ impl Cursor {
                 3,
             )
         };
+        let Some((mode @ ("s" | "t" | "m"), body)) = s.split_once('.') else {
+            return Err(bad());
+        };
         if s.len() > 160 {
             return Err(bad());
         }
-        let mut fields = s.split('.');
-        let mode = fields.next().unwrap();
-        if !matches!(mode, "m" | "s" | "t") {
-            return Err(bad());
-        }
-        let mut next = || {
-            fields
-                .next()
-                .and_then(|s| u64::from_str_radix(s, 16).ok())
-                .ok_or_else(bad)
-        };
+        let numbers = body
+            .split('.')
+            .map(|v| u64::from_str_radix(v, 16))
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|_| bad())?;
+        let [id, limit, last, count, offset, seq, seen, filter, anchor] =
+            numbers.try_into().map_err(|_| bad())?;
         let c = Self {
-            id: next()?,
+            id,
             end: Position {
-                offset: next()?,
-                seq: next()?,
+                offset: limit,
+                seq: last,
             },
-            count: next()?,
-            at: Position {
-                offset: next()?,
-                seq: next()?,
-            },
-            seen: next()?,
-            filter: next()?,
-            anchor: next()?,
+            count,
+            at: Position { offset, seq },
+            seen,
+            filter,
+            anchor,
             tail: mode != "s",
             suffix: mode == "m",
         };
-        if c.at.offset == 0 || c.end.offset == 0 || c.token() != s {
+        if offset == 0 || limit == 0 || c.token() != s {
             return Err(bad());
         }
         Ok(c)

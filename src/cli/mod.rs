@@ -83,59 +83,19 @@ fn emit(value: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
-const HELP: &str = "ciallogcat-cli COMMAND [OPTIONS]
-  devices      List ADB devices
-  diagnose     Report read-only device and buffer diagnostics
-  capture      Write a bounded native JSONL document
-  start        Start a private session and return session_dir and mark
-  status       Read published progress
-  stop         Request cooperative shutdown
-  index        Build a private offline index
-  query        Page through records or stream all matches
-  crashes      Group Java, native and ANR evidence
-  get          Retrieve one complete record by sequence
-  context      Inspect neighbors around a sequence
-  skill        Print the matching agent guide
-Use COMMAND --help for flags. Both --key=value and --key value work.
-Agent loop: start, reproduce, query --cursor MARK, crashes, context --seq N, stop.";
+/// Each text usage block in the CLI manual is also its command's runtime help.
 fn help(cmd: &str) -> Result<()> {
-    let detail=match cmd{
-        "help"|"--help"|"-h"=>return writeln!(io::stdout(),"{HELP}").map_err(Into::into),
-        "devices"=>"[--adb PATH]",
-        "diagnose"=>"--serial S [--adb PATH] [--buffers LIST] [--timeout-ms 10000] [--probe-timeout-ms 2000] [--max-output-bytes 16384]",
-        "start"|"capture"=>"--serial S [--adb PATH] [--transport text] [--buffers main,system,crash] [--dump] [--tail N | --since DEVICE_TIME]
-  [--duration-secs 600] [--max-bytes 1073741824] [--max-entries 10000000]
-  capture [--output NEW_FILE|-]     start [--session-dir NEW_DIR]",
-        "status"=>"--session-dir DIR",
-        "stop"=>"--session-dir DIR [--wait-secs 10] [--force] (administrative closure only, no PID signals)",
-        "index"=>"--file FILE",
-        "get"=>"--seq N [--view decoded|stored] [--text-offset 0]",
-        "context"=>"--seq N [--before 10] [--after 10] [--same-pid] [--fields LIST]",
-        "query"|"crashes"=>"[--cursor TOKEN] [--mode snapshot|tail] [--start-at end] [--wait-ms N] [--all] [--index]
-  [--limit N] [--query STR] [--regex] [--ignore-case] [--min-level V|D|I|W|E|F]
-  [--tag STR] [--tag-exclude STR] [--pid N] [--tid N] [--package PKG]
-  [--since TIME] [--until TIME] [--time-basis received|device] (RFC3339 or age, e.g. 5m)",
-        "skill"=>"",
-        _=>return Err(usage("unknown command")),
+    let key = match cmd {
+        "help" | "--help" | "-h" => "COMMAND",
+        name => name,
     };
-    let mut out = io::stdout().lock();
-    writeln!(out, "ciallogcat-cli {cmd} {detail}")?;
-    if matches!(cmd, "query" | "context" | "crashes" | "get") {
-        writeln!(
-            out,
-            "  (--file FILE | --session-dir DIR) [--max-response-bytes 65536]"
-        )?;
-        if cmd != "get" {
-            writeln!(
-                out,
-                "  [--max-scan-records 100000] [--max-scan-bytes 16777216] [--preview-bytes 512]"
-            )?;
-        }
-    }
-    if cmd == "query" {
-        writeln!(out,"  [--format json|jsonl|text] [--fields seq,level,tag,message] (default limit 100)
-  text: [--display-time received|device|both] [--timezone local|utc] [--time-format readable|epoch|rfc3339] [--process-width 32]")?;
-    }
+    let usage = include_str!("../../docs/cli.md")
+        .split("```text")
+        .skip(1)
+        .filter_map(|part| part.split_once("```").map(|(body, _)| body.trim()))
+        .find(|text| text.split_whitespace().take(2).eq(["ciallogcat-cli", key]))
+        .ok_or_else(|| usage("unknown command"))?;
+    writeln!(io::stdout(), "{usage}")?;
     Ok(())
 }
 

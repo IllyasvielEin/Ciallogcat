@@ -276,3 +276,56 @@ fn damaged_sidecars_fall_back_and_foreign_files_are_never_overwritten() {
     assert_eq!(seqs(&s.ok(&args)), seqs(&first));
     assert_eq!(fs::read_to_string(path).unwrap(), "belongs to someone else");
 }
+
+#[test]
+fn stored_chunks_preserve_original_bytes_and_decoded_chunks_follow_the_schema() {
+    let s = Sandbox::new();
+    let mut raw = row(1, &"雪\\\"\t".repeat(4000), Some(12));
+    raw["event_kind"] = Value::Null;
+    let file = s.file(&[raw.clone()]);
+    for view in ["stored", "decoded"] {
+        let mut data = String::new();
+        loop {
+            let page = s.run(&[
+                "get",
+                "--file",
+                &file,
+                "--seq=1",
+                "--view",
+                view,
+                "--max-response-bytes=8192",
+                "--text-offset",
+                &data.len().to_string(),
+            ]);
+            assert!(page.stdout.len() <= 8192);
+            let page = page.page();
+            data.push_str(page["record_json_chunk"].as_str().unwrap());
+            assert_eq!(page["next_text_offset"], data.len());
+            if page["complete"] == true {
+                break;
+            }
+        }
+        let decoded: Value = serde_json::from_str(&data).unwrap();
+        assert_eq!(decoded["message"], raw["message"]);
+        assert_eq!(decoded["provenance"], raw["provenance"]);
+        if view == "stored" {
+            assert_eq!(data, raw.to_string());
+        } else {
+            assert!(decoded.get("event_kind").is_none());
+        }
+    }
+}
+
+#[test]
+fn unsupported_record_keys_are_rejected_in_both_views() {
+    let s = Sandbox::new();
+    let mut raw = row(1, "sample", None);
+    raw["vendor_extra"] = json!([1, 2, 3]);
+    let file = s.file(&[raw]);
+    for view in ["stored", "decoded"] {
+        assert_eq!(
+            s.fail(&["get", "--file", &file, "--seq=1", "--view", view]),
+            "invalid_source"
+        );
+    }
+}
