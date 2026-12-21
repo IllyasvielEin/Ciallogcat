@@ -9,7 +9,7 @@ use std::{
     io::{Seek, SeekFrom},
 };
 
-const MAGIC: &[u8; 8] = b"CLIDX002";
+const MAGIC: &[u8] = b"CLIDX003";
 const HEAD: u64 = 44;
 const PAGE: usize = 256;
 const BLOCK: usize = 8;
@@ -30,9 +30,10 @@ fn stamp(file: &File) -> io::Result<u64> {
     let m = file.metadata()?;
     Ok(hash((source::identity(file)?, m.modified()?, m.len())))
 }
-fn gram(s: &[u8]) -> usize {
+fn gram(s: &[u8]) -> [usize; 2] {
     let x = u32::from_le_bytes(s.try_into().unwrap());
-    ((x ^ (x >> 16)).wrapping_mul(0x9e3779b1) >> 21) as usize
+    let h = (x ^ (x >> 16)).wrapping_mul(0x9e3779b1) as usize;
+    [h >> 21, (h >> 10) & (BITS - 1)]
 }
 fn archive_path(src: &Source) -> PathBuf {
     if src.session {
@@ -110,8 +111,8 @@ impl Writer {
         }
         let mask = c.masks.last_mut().unwrap();
         let bit = 1 << (i / BLOCK % 8);
-        for s in e.message.as_bytes().windows(4) {
-            mask[gram(s)] |= bit;
+        for column in e.message.as_bytes().windows(4).flat_map(gram) {
+            mask[column] |= bit;
         }
         c.text_bytes += e.payload_bytes();
         if i + 1 == 65536 || c.text_bytes >= 32 * 1024 * 1024 {
@@ -190,7 +191,10 @@ pub(super) fn build(src: &mut Source) -> Result<PathBuf> {
     let existing = path.symlink_metadata().is_ok();
     if existing
         && (!path.symlink_metadata()?.is_file()
-            || read(&mut File::open(&path)?, 0, MAGIC.len())? != MAGIC)
+            || !matches!(
+                read(&mut File::open(&path)?, 0, MAGIC.len())?.as_slice(),
+                MAGIC | b"CLIDX002"
+            ))
     {
         return Err(invalid("index path occupied by another file"));
     }
@@ -242,7 +246,7 @@ fn literal(f: &Filter) -> Vec<usize> {
     } else {
         q.as_bytes().to_owned()
     };
-    let mut bits: Vec<_> = words.windows(4).take(24).map(gram).collect();
+    let mut bits: Vec<_> = words.windows(4).take(24).flat_map(gram).collect();
     bits.sort_unstable();
     bits.dedup();
     bits

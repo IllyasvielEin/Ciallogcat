@@ -291,6 +291,14 @@ fn damaged_sidecars_fall_back_and_foreign_files_are_never_overwritten() {
     let first = s.ok(&args);
     assert_eq!(first["scan"]["indexed"], true);
     let bytes = fs::read(&path).unwrap();
+    let mut previous = bytes.clone();
+    previous[..8].copy_from_slice(b"CLIDX002");
+    fs::write(&path, previous).unwrap();
+    let cold = s.ok(&args);
+    assert_eq!(cold["scan"]["indexed"], false);
+    assert_eq!(seqs(&cold), seqs(&first));
+    s.ok(&["index", "--file", &file]);
+    assert_eq!(s.ok(&args)["scan"]["indexed"], true);
     for offset in [0, 8, 20, 40, 47, 57, bytes.len() / 2, bytes.len() - 1] {
         let mut damaged = bytes.clone();
         damaged[offset] ^= 1;
