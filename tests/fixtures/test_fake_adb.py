@@ -35,8 +35,6 @@ PS = ["-s", "TEST-USB", "shell", "ps", "-A", "-o", "PID,NAME"]
 PS_FALLBACK = ["-s", "TEST-USB", "shell", "ps", "-A"]
 LOGCAT = ["-s", "TEST-USB", "logcat", "-v", "threadtime", "-T", "1", "-b", "main"]
 FEATURES = ["-s", "TEST-USB", "features"]
-PROTO = ["-s", "TEST-USB", "shell", "-T", "-n",
-         "exec logcat --proto -v threadtime -T 1 -b main '*:V'"]
 
 
 class FakeAdbTests(unittest.TestCase):
@@ -259,45 +257,15 @@ class FakeAdbTests(unittest.TestCase):
         self.assertEqual(reason.returncode, 1)
         self.assertEqual(reason.stderr, b"Permission denied\n" + b"x" * 80)
 
-    def test_proto_features_and_literal_binary_frames(self) -> None:
+    def test_feature_advertisement_and_failures(self) -> None:
         self.assertEqual(self.run_fake(FEATURES).stdout, b"cmd,shell_v2,stat_v2\n")
-        self.assertNotIn(b"shell_v2", self.run_fake(FEATURES, "proto_no_shell_v2").stdout.split(b","))
-        error = self.run_fake(FEATURES, "proto_feature_error")
+        self.assertNotIn(b"shell_v2", self.run_fake(FEATURES, "no_shell_v2").stdout.split(b","))
+        error = self.run_fake(FEATURES, "feature_error")
         self.assertEqual((error.returncode, error.stdout), (23, b""))
-        large_error = self.run_fake(FEATURES, "proto_feature_error_large")
+        large_error = self.run_fake(FEATURES, "feature_error_large")
         self.assertEqual((large_error.returncode, large_error.stdout), (23, b""))
         self.assertTrue(large_error.stderr.startswith(b"fake adb: features query failed "))
         self.assertGreater(len(large_error.stderr), 2 * 1024 * 1024)
-        expected = {
-            "proto_normal": fixture.proto_frame(fixture.proto_payload()),
-            "proto_unknown_priority": fixture.proto_frame(fixture.proto_payload(7)),
-            "proto_empty": b"\0" * 8,
-            "proto_unknown_only": b"\x03\0\0\0\0\0\0\0\x98\x06\x01",
-            "proto_zero_records": b"",
-            "proto_malformed": b"\x01\0\0\0\0\0\0\0\0",
-            "proto_truncated": fixture.proto_frame(fixture.proto_payload())[:-1],
-            "proto_oversized": (1024 * 1024 + 1).to_bytes(8, "little"),
-        }
-        for scenario, output in expected.items():
-            with self.subTest(scenario=scenario):
-                result = self.run_fake(PROTO, scenario)
-                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, output, b""))
-        for scenario in ("proto_unsupported", "proto_permission"):
-            result = self.run_fake(PROTO, scenario)
-            self.assertEqual((result.returncode, result.stdout), (1, b""))
-            self.assertIn(b"logcat:", result.stderr)
-        for remote in (PROTO[-1] + "; echo injected", PROTO[-1].replace("main", "unknown"),
-                       PROTO[-1].replace("'*:V'", "'*:D'")):
-            self.assertEqual(self.run_fake(PROTO[:-1] + [remote]).returncode, 2)
-
-    def test_proto_partial_frame_remains_open_until_stopped(self) -> None:
-        child = self.spawn(PROTO, "proto_partial_then_idle")
-        self.wait_for_trace(child, "proto_partial")
-        self.assertIsNone(child.poll())
-        child.kill()
-        stdout, stderr = child.communicate(timeout=2)
-        self.assertEqual(stdout, fixture.proto_frame(fixture.proto_payload()) + (5).to_bytes(8, "little") + b"\x08")
-        self.assertEqual(stderr, b"")
 
     def test_preferred_process_failure_and_empty_output_have_working_fallback(self) -> None:
         preferred = self.run_fake(PS, "ps_fallback")

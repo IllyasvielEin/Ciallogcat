@@ -69,7 +69,7 @@ jobs:
       - name: Formatting
         run: cargo fmt --all --check
       - name: Tests
-        run: cargo test --locked -p ciallogcat -p ciallogcat-core
+        run: cargo test --locked -p ciallogcat -p ciallogcat-core --all-targets
       - name: Clippy
         run: cargo clippy --locked -p ciallogcat -p ciallogcat-core --all-targets -- -D warnings
       - name: Release build
@@ -138,7 +138,7 @@ jobs:
       - name: Formatting
         run: cargo fmt --all --check
       - name: Headless tests
-        run: cargo test --locked -p ciallogcat-cli -p ciallogcat-core
+        run: cargo test --locked -p ciallogcat-cli -p ciallogcat-core --all-targets
       - name: Headless Clippy
         run: cargo clippy --locked -p ciallogcat-cli -p ciallogcat-core --all-targets -- -D warnings
       - name: CLI release build

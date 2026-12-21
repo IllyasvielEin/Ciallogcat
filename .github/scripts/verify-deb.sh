@@ -15,7 +15,6 @@ test -x /usr/bin/ciallogcat
 test -s /usr/share/icons/hicolor/scalable/apps/ciallogcat.svg
 test -s /usr/share/doc/ciallogcat/copyright
 test -s /usr/share/doc/ciallogcat/fonts/LICENSE-OFL.txt
-test -s /usr/share/doc/ciallogcat/proto/LICENSE-APACHE-2.0
 desktop-file-validate /usr/share/applications/ciallogcat.desktop
 ldd /usr/bin/ciallogcat > /tmp/ciallogcat-ldd.txt
 cat /tmp/ciallogcat-ldd.txt

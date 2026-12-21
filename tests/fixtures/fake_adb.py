@@ -15,7 +15,7 @@ Accepted argv, and only these forms:
     -s SERIAL shell -T -n "exec logcat (-b BUFFER)+ (-g|-S|-p)"
     -s SERIAL shell -T -n "getprop (ro.build.version.sdk|ro.build.version.release|ro.build.fingerprint)"
     -s SERIAL logcat -v threadtime SCOPE (-b BUFFER)+
-    -s SERIAL shell -T -n "exec logcat --proto -v threadtime SCOPE (-b BUFFER)+ '*:V'"
+
 
 SCOPE is -T N/TIME, -t N/TIME or -d. Calendar TIME is a single quoted shell word.
 The history scenario has three stored records at 10-23 12:00:01/02/03.000;
@@ -66,21 +66,10 @@ Output contract (bytes, unless otherwise noted):
   threadtime-regex cost; stream_edges covers an oversized threadtime line.
   event="burst_complete", lines=128, bytes=33554432 is traced only after all
   bytes have been written; then the process exits 0.
-* proto_normal: one independently encoded protobuf frame (8-byte LE length),
-  priority FATAL=8, trailing-NUL tag, embedded-NUL/invalid-UTF8 message, process.
-  These synthetic bytes test transport fidelity, not device liblog preservation.
-* proto_empty / proto_unknown_only: one empty / unknown-field-only payload.
-* proto_zero_records: successful empty stream, with no schema evidence.
-* proto_unknown_priority: numeric 7 (not protobuf Fatal) plus ordinary fields.
-* proto_malformed / proto_truncated / proto_oversized: invalid wire payload /
-  partial frame payload / 1 MiB + 1 declared length, without allocating payload.
-* proto_unsupported / proto_permission: no stdout, diagnostic stderr, exit 1.
-* proto_no_shell_v2: features lacks the exact shell_v2 token.
-* proto_feature_error: features exits 23; no capability inference is possible.
-* proto_feature_error_large: features exits 23 after 2 MiB of invalid-UTF8 stderr;
+* no_shell_v2: features lacks the exact shell_v2 token.
+* feature_error: features exits 23; no capability inference is possible.
+* feature_error_large: features exits 23 after 2 MiB of invalid-UTF8 stderr;
   this must become a bounded status diagnostic rather than unbounded metadata.
-* proto_partial_then_idle: one complete frame, then a declared frame containing
-  only its first payload byte. Both pipes remain open until stop/watchdog.
 * diagnostic_partial: sizes succeed; statistics permission denied with retained
   stdout; prune unsupported; release has an unknown failure. Other items work.
 * diagnostic_permission / diagnostic_unsupported: help returns the named failure.
@@ -132,11 +121,7 @@ SCENARIOS = frozenset(
         "stderr_tail",
         "continuous",
         "burst",
-        "proto_normal", "proto_empty", "proto_unknown_only", "proto_zero_records",
-        "proto_unknown_priority", "proto_malformed", "proto_truncated", "proto_oversized",
-        "proto_unsupported", "proto_permission", "proto_no_shell_v2", "proto_feature_error",
-        "proto_partial_then_idle",
-        "proto_feature_error_large",
+        "no_shell_v2", "feature_error", "feature_error_large",
         "diagnostic_partial", "diagnostic_permission", "diagnostic_unsupported",
         "diagnostic_silent", "diagnostic_stderr_forever", "diagnostic_large",
         "diagnostic_help_stderr", "diagnostic_slow",
@@ -266,8 +251,6 @@ def parse_command(args: list[str]) -> tuple[str, str | None]:
             ):
                 return {"-g": "diagnostic_sizes", "-S": "diagnostic_statistics",
                         "-p": "diagnostic_prune"}[remote[-1]], serial
-        if remote[:5] == ["exec", "logcat", "--proto", "-v", "threadtime"] and remote[-1:] == ["*:V"] and scope_and_buffers(remote[5:-1]):
-            return "proto", serial
     if rest[:3] == ["logcat", "-v", "threadtime"] and scope_and_buffers(rest[3:]):
         return "logcat", serial
     raise ValueError("unsupported argv")
@@ -281,17 +264,6 @@ def wait_forever() -> None:
     # The watchdog, not this loop, enforces the deadline.
     while True:
         time.sleep(3600)
-
-
-def proto_payload(priority: int = 8) -> bytes:
-    # Hand-encoded official fields, intentionally independent of Rust/prost.
-    return (b"\x08\x01\x10\x02\x18" + bytes([priority])
-            + b"\x20\x2a\x28\x04\x30\x05\x3a\x04Tag\x00"
-            + b"\x42\x04m\x00\xff\n\x4a\x03app")
-
-
-def proto_frame(payload: bytes) -> bytes:
-    return len(payload).to_bytes(8, "little") + payload
 
 
 def diagnostic(command: str, args: list[str], scenario: str) -> int:
@@ -354,7 +326,7 @@ def diagnostic(command: str, args: list[str], scenario: str) -> int:
             write_all(2, b"adb: transport disconnected\n")
             return 17
     output = {
-        # Deliberately omit nsec and proto, while reporting a recent SDK. Help
+        # Deliberately omit nsec, while reporting a recent SDK. Help
         # absence and API-level observations cannot establish OEM support.
         "diagnostic_help": b"Usage: logcat [options]\n -g buffer sizes\n -S statistics\n -p prune list\n -v threadtime,epoch\n",
         "diagnostic_sizes": b"main: ring buffer is 256 KiB (64 KiB consumed), max entry is 5120 B\n",
@@ -365,31 +337,6 @@ def diagnostic(command: str, args: list[str], scenario: str) -> int:
         "diagnostic_fingerprint": b"mock/vendor/device:15/BUILD/123:user/release-keys\n",
     }[command]
     write_all(2 if scenario == "diagnostic_help_stderr" and command == "diagnostic_help" else 1, output)
-    return 0
-
-
-def proto_logcat(args: list[str], scenario: str) -> int:
-    if scenario == "proto_partial_then_idle":
-        write_all(1, proto_frame(proto_payload()) + (5).to_bytes(8, "little") + b"\x08")
-        trace(args, scenario, "proto_partial")
-        wait_forever()
-    if scenario in ("proto_unsupported", "proto_permission"):
-        diagnostic = (b"logcat: unrecognized option '--proto'\n"
-                      if scenario == "proto_unsupported" else b"logcat: Permission denied\n")
-        write_all(2, diagnostic)
-        return 1
-    if scenario == "proto_zero_records":
-        return 0
-    if scenario == "proto_oversized":
-        data = (1024 * 1024 + 1).to_bytes(8, "little")
-    elif scenario == "proto_truncated":
-        data = proto_frame(proto_payload())[:-1]
-    else:
-        payload = {"proto_empty": b"", "proto_unknown_only": b"\x98\x06\x01",
-                   "proto_malformed": b"\x00",
-                   "proto_unknown_priority": proto_payload(7)}.get(scenario, proto_payload())
-        data = proto_frame(payload)
-    write_all(1, data)
     return 0
 
 
@@ -496,8 +443,6 @@ def main() -> int:
             return 1
     if command == "logcat":
         return logcat(args, scenario)
-    if command == "proto":
-        return proto_logcat(args, scenario)
     if command.startswith("diagnostic_"):
         return diagnostic(command, args, scenario)
     if scenario == "query_error":
@@ -508,13 +453,13 @@ def main() -> int:
     if command == "devices":
         output = devices_output(scenario)
     elif command == "features":
-        if scenario == "proto_feature_error_large":
+        if scenario == "feature_error_large":
             write_all(2, b"fake adb: features query failed " + b"\xff" * (2 * 1024 * 1024))
             return 23
-        if scenario == "proto_feature_error":
+        if scenario == "feature_error":
             write_all(2, b"fake adb: features query failed\n")
             return 23
-        output = (b"cmd,not_shell_v2,shell_v2_extra\n" if scenario == "proto_no_shell_v2"
+        output = (b"cmd,not_shell_v2,shell_v2_extra\n" if scenario == "no_shell_v2"
                   else b"cmd,shell_v2,stat_v2\n")
     elif command == "packages":
         output = PACKAGES

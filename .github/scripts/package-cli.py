@@ -54,8 +54,6 @@ def package() -> Path:
         shutil.copy2(Path("target/release") / executable, stage / executable)
         shutil.copy2("LICENSE", stage / "LICENSE")
         shutil.copy2("docs/cli.md", stage / "README.md")
-        shutil.copy2("proto/LICENSE-APACHE-2.0", stage / "LICENSE-AOSP.txt")
-        shutil.copy2("proto/README.md", stage / "PROTOBUF-NOTICE.md")
         shutil.copy2("docs/agent-query.md", stage / "agent-query.md")
         shutil.copy2("skills/ciallogcat-cli/SKILL.md", stage / "SKILL.md")
         if platform == "windows-x86_64":
@@ -128,8 +126,6 @@ def package_deb() -> Path:
         binary.chmod(0o755)
         shutil.copyfile("LICENSE", documentation / "copyright")
         shutil.copyfile("docs/cli.md", documentation / "README.md")
-        shutil.copyfile("proto/LICENSE-APACHE-2.0", documentation / "LICENSE-AOSP.txt")
-        shutil.copyfile("proto/README.md", documentation / "PROTOBUF-NOTICE.md")
         shutil.copyfile("docs/agent-query.md", documentation / "agent-query.md")
         shutil.copyfile("skills/ciallogcat-cli/SKILL.md", documentation / "SKILL.md")
         for document in documentation.iterdir():
