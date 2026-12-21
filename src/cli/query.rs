@@ -476,7 +476,7 @@ pub(super) fn run(cmd: &str, mut a: Args) -> Result<()> {
         return Ok(());
     }
     if crash {
-        let (mut groups, count, mut truncated) = collector.finish(limit as usize);
+        let (mut groups, count, mut truncated) = collector.finish(limit as usize, budget.preview);
         let mut size = serde_json::to_vec(&response)?.len() + 128;
         groups.retain(|g| {
             size += serde_json::to_vec(g).unwrap().len() + 1;

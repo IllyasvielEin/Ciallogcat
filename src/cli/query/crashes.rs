@@ -3,9 +3,7 @@
 use super::*;
 use ciallogcat::model::package_owns_process;
 
-pub(super) fn candidate(tag: &str) -> bool {
-    matches!(tag, "AndroidRuntime" | "libc" | "DEBUG" | "ActivityManager")
-}
+use ciallogcat::incident::{Hint::*, rule};
 
 #[derive(Default, Serialize)]
 struct Incident {
@@ -32,28 +30,27 @@ struct Incident {
 pub(super) struct Collector {
     open: Vec<Incident>,
     groups: Vec<Incident>,
-    pub incidents: u64,
-    pub truncated: bool,
-    pub package: String,
+    incidents: u64,
+    truncated: bool,
+    package: String,
 }
 fn text(s: &str) -> String {
     preview(s.trim(), 240).into()
 }
-fn between(s: &str, left: &str, right: &str) -> Option<String> {
+fn process(s: &str) -> String {
+    // Process identity needs the full supported filter length before clipping.
+    preview(s.trim(), 4096).into()
+}
+fn between<'a>(s: &'a str, left: &str, right: &str) -> Option<&'a str> {
     let (_, s) = s.split_once(left)?;
-    Some(text(s.split_once(right).map_or(s, |(part, _)| part)))
+    Some(s.split_once(right).map_or(s, |(part, _)| part))
 }
 fn frame_key(frame: &str) -> String {
-    let file = frame
-        .split(" (")
-        .next()
-        .unwrap()
-        .rsplit('/')
-        .next()
-        .unwrap();
-    let Some((_, symbol)) = frame.split_once(" (") else {
+    let (path, symbol) = frame.split_once(" (").unwrap_or((frame, ""));
+    let file = path.rsplit('/').next().unwrap();
+    if symbol.is_empty() {
         return file.to_owned();
-    };
+    }
     let symbol = symbol.strip_suffix(')').unwrap_or(symbol);
     let clean = symbol
         .rsplit_once('+')
@@ -68,7 +65,7 @@ impl Incident {
         match self.kind {
             "java_crash" => {
                 if let Some(name) = s.strip_prefix("Process: ") {
-                    self.process = name.split(',').next().map(text);
+                    self.process = name.split(',').next().map(process);
                 } else if let Some(cause) = s.strip_prefix("Caused by: ") {
                     self.cause = Some(text(cause));
                     self.frames.clear();
@@ -88,10 +85,12 @@ impl Incident {
             }
             _ => {
                 if s.starts_with("pid: ") {
-                    self.process = between(s, ">>> ", " <<<").or(self.process.take());
-                    self.thread = between(s, "name: ", "  ").or(self.thread.take());
+                    self.process = between(s, ">>> ", " <<<")
+                        .map(process)
+                        .or(self.process.take());
+                    self.thread = between(s, "name: ", "  ").map(text).or(self.thread.take());
                 } else if s.starts_with("signal ") {
-                    self.signature = between(s, "(", ")").unwrap_or_default();
+                    self.signature = between(s, "(", ")").map(text).unwrap_or_default();
                 } else if let Some(abort) = s.strip_prefix("Abort message: ") {
                     self.headline = Some(text(abort.trim_matches('\'')));
                 } else if s.starts_with('#')
@@ -162,23 +161,18 @@ impl Collector {
             ..Default::default()
         }
     }
+    fn accepts(&self, e: &Incident) -> bool {
+        self.package.is_empty()
+            || e.process
+                .as_deref()
+                .is_some_and(|p| package_owns_process(&self.package, p))
+    }
     pub fn has_candidate(&self) -> bool {
-        self.incidents > 0
-            || self.open.iter().any(|g| {
-                self.package.is_empty()
-                    || g.process
-                        .as_deref()
-                        .is_some_and(|p| package_owns_process(&self.package, p))
-            })
+        self.incidents > 0 || self.open.iter().any(|g| self.accepts(g))
     }
     fn close(&mut self, i: usize) {
         let mut e = self.open.remove(i);
-        if !self.package.is_empty()
-            && !e
-                .process
-                .as_deref()
-                .is_some_and(|p| package_owns_process(&self.package, p))
-        {
+        if !self.accepts(&e) {
             return;
         }
         self.incidents += 1;
@@ -203,7 +197,7 @@ impl Collector {
         }
     }
     pub fn feed(&mut self, e: &LogEntry, ordinal: u64) {
-        let Some(log) = e.log_fields().filter(|f| candidate(&f.tag)) else {
+        let Some((hint, prefix, _)) = e.log_fields().and_then(|f| rule(&f.tag)) else {
             return;
         };
         let p = e.provenance.unwrap();
@@ -212,20 +206,13 @@ impl Collector {
                 self.close(i);
             }
         }
-        let tag = log.tag.as_ref();
+        let tag = e.tag.as_ref();
         for s in e.message.lines().take(256).map(str::trim) {
-            let kind = match tag {
-                "AndroidRuntime" if s.starts_with("FATAL EXCEPTION:") => "java_crash",
-                "libc" if s.starts_with("Fatal signal ") => "native_crash",
-                "DEBUG" if s.starts_with("*** *** ***") => "native_crash",
-                "ActivityManager" if s.starts_with("ANR in ") => "anr",
-                _ => "",
-            };
             let previous = self
                 .open
                 .iter()
-                .rposition(|i| i.writer == log.pid && i.tag == tag);
-            if !kind.is_empty() {
+                .rposition(|i| i.writer == e.pid && i.tag == tag);
+            if let Some(detail) = s.strip_prefix(prefix) {
                 if let Some(i) = previous {
                     self.close(i);
                 }
@@ -233,8 +220,12 @@ impl Collector {
                     self.close(0);
                 }
                 let mut group = Incident {
-                    kind,
-                    writer: log.pid,
+                    kind: match hint {
+                        JavaFatal => "java_crash",
+                        Anr => "anr",
+                        _ => "native_crash",
+                    },
+                    writer: e.pid,
                     tag: tag.into(),
                     active: ordinal,
                     occurrences: 1,
@@ -243,33 +234,34 @@ impl Collector {
                     first_observed_unix_ms: p.observed_unix_ms,
                     ..Default::default()
                 };
-                match tag {
-                    "AndroidRuntime" => {
-                        group.thread = Some(text(&s["FATAL EXCEPTION:".len()..]));
-                        group.process = log.process.as_deref().map(text);
-                        group.pids.push(log.pid);
+                match hint {
+                    JavaFatal => {
+                        group.thread = Some(text(detail));
+                        group.process = e.process.as_deref().map(process);
+                        group.pids.push(e.pid);
                     }
-                    "ActivityManager" => group.process = s[7..].split([' ', '(']).next().map(text),
-                    "libc" => {
+                    Anr => group.process = detail.split([' ', '(']).next().map(process),
+                    NativeSignal => {
                         let pid = s.rsplit_once(", pid ").map_or("", |(_, p)| p);
                         group.pids.push(
                             pid.split(' ')
                                 .next()
                                 .and_then(|n| n.parse().ok())
-                                .unwrap_or(log.pid),
+                                .unwrap_or(e.pid),
                         );
-                        group.process = log
+                        group.process = e
                             .process
                             .as_deref()
-                            .map(text)
-                            .or_else(|| between(pid, "(", ")"));
+                            .map(process)
+                            .or_else(|| between(pid, "(", ")").map(process));
                         group.thread = s
                             .split_once(" in tid ")
-                            .and_then(|(_, t)| between(t, "(", ")"));
-                        group.signature = between(s, "(", ")").unwrap_or_default();
+                            .and_then(|(_, t)| between(t, "(", ")"))
+                            .map(text);
+                        group.signature = between(s, "(", ")").map(text).unwrap_or_default();
                         group.headline = Some(text(s));
                     }
-                    _ => (),
+                    NativeTombstone => (),
                 }
                 self.open.push(group);
             } else if let Some(mut i) = previous {
@@ -285,13 +277,12 @@ impl Collector {
                     {
                         let signal = self.open.remove(k);
                         i -= usize::from(k < i);
-                        let tomb = &mut self.open[i];
-                        tomb.first_seq = signal.first_seq;
-                        tomb.first_observed_unix_ms = signal.first_observed_unix_ms;
-                        tomb.process = signal.process;
-                        tomb.headline = signal.headline;
-                        tomb.signature = signal.signature;
-                        tomb.thread = signal.thread;
+                        self.open[i] = Incident {
+                            writer: e.pid,
+                            tag: tag.into(),
+                            frames: std::mem::take(&mut self.open[i].frames),
+                            ..signal
+                        };
                     }
                     self.open[i].pids = vec![pid];
                 }
@@ -305,7 +296,7 @@ impl Collector {
             }
         }
     }
-    pub fn finish(mut self, limit: usize) -> (Vec<Value>, u64, bool) {
+    pub fn finish(mut self, limit: usize, max_preview: usize) -> (Vec<Value>, u64, bool) {
         while !self.open.is_empty() {
             self.close(0);
         }
@@ -315,8 +306,21 @@ impl Collector {
             .groups
             .into_iter()
             .take(limit)
-            .map(|g| {
+            .map(|mut g| {
+                let mut clipped = false;
+                for field in g
+                    .headline
+                    .iter_mut()
+                    .chain(&mut g.cause)
+                    .chain(&mut g.frames)
+                {
+                    clipped |= field.len() > max_preview;
+                    field.truncate(field.floor_char_boundary(max_preview));
+                }
                 let mut row = json!(g);
+                if clipped {
+                    row["preview_truncated"] = true.into();
+                }
                 row.as_object_mut().unwrap().retain(|_, v| !v.is_null());
                 row
             })

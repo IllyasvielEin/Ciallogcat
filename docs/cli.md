@@ -196,7 +196,10 @@ ciallogcat-cli crashes (--file FILE | --session-dir DIR) [--all] [--index]
 Use `crashes --all` for complete grouping across page boundaries. The group
 limit is 1–200. Check `groups_truncated` before treating the list as exhaustive.
 Package filtering happens after linking Java, ANR and native tombstone evidence.
-Other row filters can remove related lines. Groups are diagnostic hints.
+Other row filters can remove related lines. Group signatures use evidence
+before display clipping. The collector keeps up to 240 bytes per text excerpt.
+`--preview-bytes` can further limit the headline, cause and stack frames.
+Groups are diagnostic hints.
 
 ```text
 ciallogcat-cli context (--file FILE | --session-dir DIR) --seq N

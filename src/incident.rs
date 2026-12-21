@@ -1,5 +1,5 @@
 //! Small, explainable log signatures. A match is a navigation hint, not a diagnosis.
-use crate::model::{Level, LogEntry, LogEntryKind};
+use crate::model::{Level, LogEntry};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Hint {
@@ -29,32 +29,23 @@ impl Hint {
     }
 }
 
+/// The navigation threshold applies to the opening line only. Collectors
+/// need all rows from these writers to join stack frames and other details.
+pub fn rule(tag: &str) -> Option<(Hint, &'static str, Level)> {
+    use Hint::*;
+    Some(match tag {
+        "AndroidRuntime" => (JavaFatal, "FATAL EXCEPTION:", Level::Error),
+        "libc" => (NativeSignal, "Fatal signal ", Level::Fatal),
+        "DEBUG" => (NativeTombstone, "*** *** ***", Level::Fatal),
+        "ActivityManager" => (Anr, "ANR in ", Level::Error),
+        _ => return None,
+    })
+}
+
 pub fn classify(entry: &LogEntry) -> Option<Hint> {
-    if entry.kind != LogEntryKind::Log {
-        return None;
-    }
-    // Inspect a bounded prefix, never scan an arbitrary multi-megabyte body
-    // during indexing. Full text remains untouched for reading and copying.
-    let mut end = entry.message.len().min(256);
-    while !entry.message.is_char_boundary(end) {
-        end -= 1;
-    }
-    let message = entry.message[..end].trim_start();
-    match (entry.tag.as_ref(), entry.level) {
-        ("AndroidRuntime", Level::Error | Level::Fatal)
-            if message.starts_with("FATAL EXCEPTION:") =>
-        {
-            Some(Hint::JavaFatal)
-        }
-        ("libc", Level::Fatal) if message.starts_with("Fatal signal ") => Some(Hint::NativeSignal),
-        ("DEBUG", Level::Fatal) if message.starts_with("*** *** ***") => {
-            Some(Hint::NativeTombstone)
-        }
-        ("ActivityManager", Level::Error | Level::Fatal) if message.starts_with("ANR in ") => {
-            Some(Hint::Anr)
-        }
-        _ => None,
-    }
+    let (hint, prefix, minimum) = rule(&entry.log_fields()?.tag)?;
+    let message = &entry.message[..entry.message.floor_char_boundary(256)];
+    (entry.level >= minimum && message.trim_start().starts_with(prefix)).then_some(hint)
 }
 
 #[cfg(test)]

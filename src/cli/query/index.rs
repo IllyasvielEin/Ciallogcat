@@ -93,7 +93,7 @@ impl Writer {
                 .process
                 .as_ref()
                 .map_or_else(|| "?".into(), |s| format!("a{s}")));
-            if crashes::candidate(&f.tag) {
+            if ciallogcat::incident::rule(&f.tag).is_some() {
                 add("c".into());
             }
         }

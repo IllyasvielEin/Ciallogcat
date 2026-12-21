@@ -203,3 +203,56 @@ fn failed_stream_never_issues_a_success_summary() {
     assert!(!out.stdout.is_empty());
     assert!(!out.stderr.contains("query_summary"));
 }
+
+#[test]
+fn incident_matching_and_grouping_precede_utf8_preview_limits() {
+    let s = Sandbox::new();
+    let package = format!("com.{}.shop", "company.".repeat(30));
+    let lines = [
+        "FATAL EXCEPTION: main",
+        &format!("Process: {package}, PID: 42"),
+        "java.lang.IllegalArgumentException: 不可用",
+        "    at com.example.Cart.pay(Cart.kt:88)",
+    ];
+    let rows: Vec<_> = lines
+        .iter()
+        .cycle()
+        .take(8)
+        .enumerate()
+        .map(|(i, msg)| {
+            let mut entry = row(i as u64 + 1, msg, None);
+            entry["tag"] = "AndroidRuntime".into();
+            entry["level"] = "E".into();
+            entry
+        })
+        .collect();
+    let file = s.file(&rows);
+    for extra in [vec![], vec!["--index"]] {
+        let args = [
+            &[
+                "crashes",
+                "--all",
+                "--file",
+                &file,
+                "--max-scan-records=1",
+                "--package",
+                &package,
+                "--preview-bytes=4",
+            ][..],
+            &extra,
+        ]
+        .concat();
+        let result = s.ok(&args);
+        assert_eq!(result["incidents"], 2);
+        let g = &result["groups"][0];
+        assert_eq!(g["occurrences"], 2);
+        assert_eq!(g["headline"], "java");
+        assert_eq!(g["frames"][0], "com.");
+        assert_eq!(g["preview_truncated"], true);
+        assert!(g["signature"].as_str().unwrap().contains("Cart.pay"));
+        assert_eq!(
+            (g["first_seq"].as_u64(), g["last_seq"].as_u64()),
+            (Some(1), Some(8))
+        );
+    }
+}
