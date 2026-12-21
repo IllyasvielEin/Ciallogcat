@@ -1,6 +1,34 @@
 //! Writer publication is tied to complete flushed batches, including metadata.
 use super::*;
 
+#[cfg(windows)]
+#[test]
+fn status_publication_survives_a_reader_blocking_replacement_briefly() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let mut status = Status {
+        kind: "status".into(),
+        record_schema_version: document::SCHEMA_VERSION,
+        session_dir: dir.path().into(),
+        ..Status::default()
+    };
+    status.publish().unwrap();
+    let reader = File::options()
+        .read(true)
+        .share_mode(1) // FILE_SHARE_READ without FILE_SHARE_DELETE
+        .open(dir.path().join("status.json"))
+        .unwrap();
+    let close = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(25));
+        drop(reader);
+    });
+    status.state = "completed".into();
+    let result = status.publish();
+    close.join().unwrap();
+    result.unwrap();
+    assert!(read(dir.path()).unwrap().terminal());
+}
+
 struct Output {
     written: Arc<Mutex<Vec<u8>>>,
     space: usize,

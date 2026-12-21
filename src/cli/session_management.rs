@@ -48,8 +48,21 @@ impl Status {
         if !self.session_dir.as_os_str().is_empty() {
             let mut file = tempfile::NamedTempFile::new_in(&self.session_dir)?;
             serde_json::to_writer(&mut file, self)?;
-            file.persist(self.session_dir.join("status.json"))
-                .map_err(|e| e.error)?;
+            let path = self.session_dir.join("status.json");
+            // MoveFileEx cannot replace a status file held without delete
+            // sharing. Retry just the rename, for at most 127 ms of sleeps.
+            let mut delay = 1;
+            while let Err(e) = file.persist(&path) {
+                if !cfg!(windows)
+                    || delay > 64
+                    || !matches!(e.error.raw_os_error(), Some(5 | 32 | 33))
+                {
+                    return Err(e.error.into());
+                }
+                file = e.file;
+                std::thread::sleep(Duration::from_millis(delay));
+                delay *= 2;
+            }
         }
         Ok(())
     }
