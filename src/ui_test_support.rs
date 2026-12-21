@@ -7,7 +7,7 @@ pub fn append(app: &mut CiallogcatApp, mut row: LogEntry) {
     if s.serial.is_empty() {
         s.serial = "fake".into();
         s.buffers = app.cfg.buffers.clone();
-        s.session.begin_attempt().unwrap();
+        s.session.begin_attempt(&s.buffers, &s.scope).unwrap();
         s.session.stream_started().unwrap();
     }
     row.provenance = Some(

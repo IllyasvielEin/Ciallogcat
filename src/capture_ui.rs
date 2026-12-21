@@ -137,7 +137,6 @@ impl SnapshotBudget {
 use adb::{BackendEvent, DeviceInfo, LogcatEvent};
 use ciallogcat::{
     capture_controller::{Controller, Intent, Status},
-    capture_facts::CaptureFacts,
     process_names::ProcessNames,
     session::Session,
 };
@@ -147,7 +146,6 @@ use std::sync::mpsc;
 pub struct Source {
     pub serial: String,
     pub session: Session,
-    pub facts: CaptureFacts,
     pub scope: CaptureScope,
     pub buffers: Vec<LogBuffer>,
     pub budget: Option<SnapshotBudget>,
@@ -251,9 +249,7 @@ impl Live {
     pub fn request(&mut self, intent: Intent) {
         let closing = matches!(intent, Intent::Closed);
         if self.ctrl.request(intent, Instant::now()) {
-            self.source
-                .facts
-                .stop_requested("user", self.source.session.last_seq());
+            self.source.session.stop_requested("user");
             if let Some(h) = &mut self.handle {
                 h.stop();
             }
@@ -285,20 +281,18 @@ impl Live {
         source.names = Default::default();
         source.diagnostic = None;
         source.watch.invalidate();
-        let Some(attempt) = source.session.begin_attempt() else {
+        if source
+            .session
+            .begin_attempt(&source.buffers, &source.scope)
+            .is_none()
+        {
             self.ctrl.exited(
                 id,
                 tr!("日志 attempt 计数已耗尽，采集已停止。"),
                 Instant::now(),
             );
             return;
-        };
-        source.facts.begin_attempt(
-            attempt,
-            &source.buffers,
-            &source.scope,
-            source.session.last_seq(),
-        );
+        }
         match adb::start_logcat_with_scope(
             self.adb.as_ref().unwrap(),
             &source.serial,
@@ -310,7 +304,7 @@ impl Live {
         ) {
             Ok(handle) => self.handle = Some(handle),
             Err(error) => {
-                source.facts.exited(None, &error, source.session.last_seq());
+                source.session.exited(None, &error);
                 self.ctrl.exited(id, error, Instant::now());
             }
         }
@@ -322,7 +316,6 @@ impl Live {
         let now = Instant::now();
         let s = &mut self.source;
         let own = self.owner == Some(s.session.id());
-        let seq = s.session.last_seq();
         match event {
             LogcatEvent::Exited { code, error } => {
                 self.handle = None;
@@ -335,14 +328,14 @@ impl Live {
                     .or_else(|| s.diagnostic.take())
                     .unwrap_or_else(|| format!("Logcat {code:?}"));
                 if completed {
-                    s.facts.snapshot_completed(seq);
+                    s.session.snapshot_completed();
                     self.ctrl.completed(id, now);
                     self.error = Some(tr!("历史快照已完成；未开启持续跟随。"));
                 } else {
                     self.ctrl.exited(id, message.clone(), now);
                 }
                 if own {
-                    s.facts.exited(code, &message, seq);
+                    s.session.exited(code, &message);
                     s.watch.invalidate();
                 }
             }
@@ -356,15 +349,13 @@ impl Live {
                     s.watch.invalidate();
                 } else {
                     for change in s.watch.observe(package, s.names.sample()) {
-                        s.facts.process_observation(json!(change), seq);
+                        s.session.process_observation(json!(change));
                     }
                 }
             }
             LogcatEvent::Started => {
                 self.ctrl.started(id, now);
-                if let Some(segment) = s.session.stream_started() {
-                    s.facts.stream_started(segment, seq);
-                } else {
+                if s.session.stream_started().is_none() {
                     self.error = Some(tr!("日志 segment 计数已耗尽，采集已停止。"));
                     self.request(Intent::Paused);
                 }
@@ -375,14 +366,14 @@ impl Live {
                 if let Some(b) = &mut s.budget
                     && !b.admit(view.entries.next_push_memory_bytes(&e), now)
                 {
-                    s.facts.record_discarded();
+                    s.session.record_discarded();
                     return;
                 }
                 e.provenance = s.session.next_record(ms);
                 if e.provenance.is_some() {
                     view.entries.push(e);
                 } else {
-                    s.facts.fault(seq);
+                    s.session.fault();
                     self.ctrl.status = Status::Failed(tr!("无法分配唯一日志身份，采集已停止。"));
                     if let Some(h) = &mut self.handle {
                         h.stop();
@@ -434,9 +425,7 @@ impl Live {
         {
             b.check_time(now);
             if let Some(reason) = b.stop_reason {
-                self.source
-                    .facts
-                    .stop_requested(reason, self.source.session.last_seq());
+                self.source.session.stop_requested(reason);
                 self.request(Intent::Paused);
                 let label = match reason {
                     "snapshot_record_limit" => "100,000 条上限",
@@ -509,13 +498,10 @@ mod tests {
             panic!()
         };
         live.owner = Some(live.source.session.id());
-        let n = live.source.session.begin_attempt().unwrap();
-        live.source.facts.begin_attempt(
-            n,
-            &live.source.buffers,
-            &live.source.scope,
-            live.source.session.last_seq(),
-        );
+        live.source
+            .session
+            .begin_attempt(&live.source.buffers, &live.source.scope)
+            .unwrap();
         live.log(id, LogcatEvent::Started, &mut h.app.view, "");
         id
     }
@@ -549,7 +535,10 @@ mod tests {
         live.log(second, row("resumed"), v, "");
         let p = v.entries[2].provenance.unwrap();
         assert_eq!((p.seq, p.segment, p.attempt), (3, 2, 2));
-        assert_eq!(live.source.facts.snapshot("active").completeness, "partial");
+        assert_eq!(
+            live.source.session.snapshot("active").completeness,
+            "partial"
+        );
         h.app.switch("another".into());
         let live = &mut h.app.live;
         let v = &mut h.app.view;

@@ -304,8 +304,9 @@ fn run(config: Config, status: &mut Status, sink: Box<dyn Write + Send>) -> Resu
             }
         }
         if let Some(id) = ctrl.poll(t, true) {
-            attempts += 1;
-            session.begin_attempt().unwrap();
+            attempts = session
+                .begin_attempt(&config.buffers, &config.scope)
+                .unwrap();
             names = ProcessNames::default();
             match adb::start_logcat_with_scope(
                 &config.adb,

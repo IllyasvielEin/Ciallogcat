@@ -15,7 +15,12 @@ fn sample() -> Document {
         LogEntry::new("10-11 10:20:30.123", 42, 43, "Tag", Level::Warn, "雪\0\n "),
         LogEntry::unparsed("invalid \u{fffd}"),
     ] {
-        session.begin_attempt().unwrap();
+        session
+            .begin_attempt(
+                &header.source.requested_buffers,
+                &header.source.capture_scope,
+            )
+            .unwrap();
         session.stream_started().unwrap();
         session.next_record(None);
         entry.provenance = session.next_record(Some(123));

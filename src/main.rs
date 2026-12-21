@@ -305,8 +305,7 @@ impl CiallogcatApp {
     }
     fn clear(&mut self) {
         let src = &mut self.live.source;
-        src.facts
-            .view_cleared(self.view.entries.len(), src.session.last_seq());
+        src.session.view_cleared(self.view.entries.len());
         self.view.reset(LogStore::default(), self.view.follow);
     }
     fn switch(&mut self, serial: String) {
@@ -342,7 +341,7 @@ impl CiallogcatApp {
         let n = self
             .view
             .trim(self.cfg.memory_limit_mib * MIB, self.cfg.row_height + 6.0);
-        self.live.source.facts.retention_removed(n);
+        self.live.source.session.retention_removed(n);
     }
     fn enabled(&self, a: Action) -> bool {
         match a {

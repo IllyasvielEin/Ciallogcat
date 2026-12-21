@@ -17,8 +17,9 @@ pub struct RecordIdentity {
 /// Owned by a live document, not by the rolling store or the UI selection.
 /// Clear, retention, pause and reconnect must keep this same allocator.
 pub struct Session {
-    position: RecordIdentity,
-    started: bool,
+    pub(crate) position: RecordIdentity,
+    pub(crate) started: bool,
+    pub(crate) facts: crate::capture_facts::CaptureFacts,
 }
 
 impl Default for Session {
@@ -32,6 +33,7 @@ impl Default for Session {
                 observed_unix_ms: None,
             },
             started: false,
+            facts: Default::default(),
         }
     }
 }
@@ -45,18 +47,13 @@ impl Session {
         self.position.seq
     }
 
-    pub fn begin_attempt(&mut self) -> Option<u64> {
-        self.started = false;
-        self.position.attempt = self.position.attempt.checked_add(1)?;
-        Some(self.position.attempt)
-    }
-
     pub fn stream_started(&mut self) -> Option<u64> {
         if self.position.attempt == 0 || self.started {
             return None;
         }
         self.position.segment = self.position.segment.checked_add(1)?;
         self.started = true;
+        self.observe("stream_started", serde_json::json!({}));
         Some(self.position.segment)
     }
 
@@ -75,15 +72,19 @@ impl Session {
 mod tests {
     use super::*;
 
+    fn begin(session: &mut Session) -> Option<u64> {
+        session.begin_attempt(&crate::model::LogBuffer::defaults(), &Default::default())
+    }
+
     #[test]
     fn identities_survive_store_clear_retention_and_reconnect() {
         let mut session = Session::default();
-        session.begin_attempt().unwrap();
+        begin(&mut session).unwrap();
         session.stream_started().unwrap();
         let first = session.next_record(Some(42)).unwrap();
         // Neither dropping rows nor starting a new ADB process resets seq.
-        session.begin_attempt().unwrap();
-        session.begin_attempt().unwrap(); // One failed start left no records.
+        begin(&mut session).unwrap();
+        begin(&mut session).unwrap(); // One failed start left no records.
         session.stream_started().unwrap();
         let second = session.next_record(None).unwrap();
         assert_eq!(first.session_id, second.session_id);
@@ -102,18 +103,18 @@ mod tests {
         let mut session = Session::default();
         assert_eq!(session.stream_started(), None);
         assert_eq!(session.next_record(None), None);
-        session.begin_attempt().unwrap();
+        begin(&mut session).unwrap();
         assert_eq!(session.next_record(None), None);
         session.stream_started().unwrap();
         assert_eq!(session.stream_started(), None);
-        session.begin_attempt().unwrap();
+        begin(&mut session).unwrap();
         assert_eq!(session.next_record(None), None);
         session.stream_started().unwrap();
         session.position.seq = u64::MAX;
         assert_eq!(session.next_record(None), None);
         assert_eq!(session.last_seq(), u64::MAX);
         session.position.attempt = u64::MAX;
-        assert_eq!(session.begin_attempt(), None);
+        assert_eq!(begin(&mut session), None);
         session.position.segment = u64::MAX;
         assert_eq!(session.stream_started(), None);
     }

@@ -80,8 +80,8 @@ impl CiallogcatApp {
         } else {
             "stopped"
         };
-        let mut end = retained(&entries).finish(&header, s.facts.snapshot(state));
-        end.scope.omitted_before = Some(s.facts.omitted());
+        let mut end = retained(&entries).finish(&header, s.session.snapshot(state));
+        end.scope.omitted_before = Some(s.session.omitted());
         Document {
             header,
             entries,

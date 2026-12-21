@@ -5,8 +5,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
-use crate::document::CaptureStatus;
-use crate::model::LogBuffer;
+use crate::{
+    capture_scope::CaptureScope, document::CaptureStatus, model::LogBuffer, session::Session,
+};
 
 const RECENT_OBSERVATIONS: usize = 64;
 const DIAGNOSTIC_BYTES: usize = 1024;
@@ -19,62 +20,49 @@ pub fn unix_ms() -> Option<u64> {
 }
 
 #[derive(Default)]
-pub struct CaptureFacts {
-    attempt: u64,
-    segment: Option<u64>,
+pub(crate) struct CaptureFacts {
     intentional_stop: bool,
     gaps: BTreeMap<&'static str, u64>,
-    retention_removed: u64,
-    cleared_records: u64,
+    omitted: u64,
     omitted_observations: u64,
     recent: VecDeque<Value>,
 }
 
-impl CaptureFacts {
+impl Session {
     fn gap(&mut self, kind: &'static str) {
-        let n = self.gaps.entry(kind).or_default();
+        let n = self.facts.gaps.entry(kind).or_default();
         *n = n.saturating_add(1);
     }
 
-    pub fn begin_attempt(
-        &mut self,
-        attempt: u64,
-        buffers: &[LogBuffer],
-        scope: &crate::capture_scope::CaptureScope,
-        after_seq: u64,
-    ) {
+    pub fn begin_attempt(&mut self, buffers: &[LogBuffer], scope: &CaptureScope) -> Option<u64> {
         // A graceful stop only introduces a gap if the same session resumes.
-        if self.intentional_stop && self.segment.is_some() {
+        let resumed = self.started && self.facts.intentional_stop;
+        self.started = false;
+        self.position.attempt = self.position.attempt.checked_add(1)?;
+        if resumed {
             self.gap("resumed_host_pauses");
         }
-        self.attempt = attempt;
-        self.segment = None;
-        self.intentional_stop = false;
+        self.facts.intentional_stop = false;
         self.observe(
             "attempt_started",
-            after_seq,
             json!({"requested_buffers":buffers,"transport":"threadtime","capture_scope":scope,"logcat_scope_args":scope.logcat_args()}),
         );
+        Some(self.position.attempt)
     }
 
-    pub fn stream_started(&mut self, segment: u64, after_seq: u64) {
-        self.segment = Some(segment);
-        self.observe("stream_started", after_seq, json!({}));
-    }
-
-    pub fn stop_requested(&mut self, reason: &str, after_seq: u64) {
-        if self.intentional_stop {
+    pub fn stop_requested(&mut self, reason: &str) {
+        if self.facts.intentional_stop {
             return;
         }
-        self.intentional_stop = true;
-        self.observe("stop_requested", after_seq, json!({"reason":reason}));
+        self.facts.intentional_stop = true;
+        self.observe("stop_requested", json!({"reason":reason}));
     }
 
-    pub fn exited(&mut self, code: Option<i32>, diagnostic: &str, after_seq: u64) {
-        let kind = if self.segment.is_none() {
+    pub fn exited(&mut self, code: Option<i32>, diagnostic: &str) {
+        let kind = if !self.started {
             self.gap("capture_start_failures");
             "start_failed"
-        } else if !self.intentional_stop {
+        } else if !self.facts.intentional_stop {
             self.gap("stream_interruptions");
             "stream_interrupted"
         } else {
@@ -83,23 +71,22 @@ impl CaptureFacts {
         let end = diagnostic.floor_char_boundary(DIAGNOSTIC_BYTES);
         self.observe(
             kind,
-            after_seq,
             json!({"exit_code":code,"diagnostic":&diagnostic[..end],"diagnostic_truncated":end<diagnostic.len()}),
         );
     }
 
-    pub fn fault(&mut self, after_seq: u64) {
+    pub fn fault(&mut self) {
         self.gap("host_capture_faults");
-        self.observe("host_capture_fault", after_seq, json!({}));
+        self.observe("host_capture_fault", json!({}));
     }
 
-    pub fn process_observation(&mut self, observation: Value, after_seq: u64) {
-        self.observe("process_snapshot_change", after_seq, observation);
+    pub fn process_observation(&mut self, observation: Value) {
+        self.observe("process_snapshot_change", observation);
     }
 
-    pub fn snapshot_completed(&mut self, after_seq: u64) {
-        self.intentional_stop = true;
-        self.observe("snapshot_completed", after_seq, json!({}));
+    pub fn snapshot_completed(&mut self) {
+        self.facts.intentional_stop = true;
+        self.observe("snapshot_completed", json!({}));
     }
 
     pub fn record_discarded(&mut self) {
@@ -107,23 +94,24 @@ impl CaptureFacts {
     }
 
     pub fn retention_removed(&mut self, count: usize) {
-        self.retention_removed = self.retention_removed.saturating_add(count as u64);
+        self.facts.omitted = self.facts.omitted.saturating_add(count as u64);
     }
 
-    pub fn view_cleared(&mut self, count: usize, after_seq: u64) {
+    pub fn view_cleared(&mut self, count: usize) {
         if count == 0 {
             return;
         }
-        self.cleared_records = self.cleared_records.saturating_add(count as u64);
-        self.observe("local_view_cleared", after_seq, json!({"records":count}));
+        self.retention_removed(count);
+        self.observe("local_view_cleared", json!({"records":count}));
     }
 
     pub fn omitted(&self) -> u64 {
-        self.retention_removed + self.cleared_records
+        self.facts.omitted
     }
 
     pub fn snapshot(&self, state: &str) -> CaptureStatus {
-        let gaps = self
+        let facts = &self.facts;
+        let gaps = facts
             .gaps
             .iter()
             .map(|(&kind, count)| {
@@ -136,7 +124,7 @@ impl CaptureFacts {
             .collect();
         CaptureStatus {
             state: state.into(),
-            completeness: if self.gaps.is_empty() {
+            completeness: if facts.gaps.is_empty() {
                 "unknown"
             } else {
                 "partial"
@@ -144,20 +132,20 @@ impl CaptureFacts {
             .into(),
             observed_unix_ms: unix_ms(),
             known_gaps: gaps,
-            attempts: self.attempt,
-            recent_observations: self.recent.iter().cloned().collect(),
-            omitted_observations: self.omitted_observations,
+            attempts: self.position.attempt,
+            recent_observations: facts.recent.iter().cloned().collect(),
+            omitted_observations: facts.omitted_observations,
             stop_reason: None,
         }
     }
-    fn observe(&mut self, kind: &str, after_seq: u64, details: Value) {
-        if self.recent.len() == RECENT_OBSERVATIONS {
-            self.recent.pop_front();
-            self.omitted_observations = self.omitted_observations.saturating_add(1);
+    pub(crate) fn observe(&mut self, kind: &str, details: Value) {
+        if self.facts.recent.len() == RECENT_OBSERVATIONS {
+            self.facts.recent.pop_front();
+            self.facts.omitted_observations = self.facts.omitted_observations.saturating_add(1);
         }
-        self.recent.push_back(json!({
-            "kind":kind,"attempt":self.attempt,"segment":self.segment,
-            "after_seq":after_seq,"observed_unix_ms":unix_ms(),"details":details,
+        self.facts.recent.push_back(json!({
+            "kind":kind,"attempt":self.position.attempt,"segment":self.started.then_some(self.position.segment),
+            "after_seq":self.last_seq(),"observed_unix_ms":unix_ms(),"details":details,
         }));
     }
 }
@@ -168,40 +156,47 @@ mod tests {
 
     #[test]
     fn interruption_survives_bounded_history_and_view_changes() {
-        let mut facts = CaptureFacts::default();
+        let mut facts = Session::default();
         for attempt in 1..=100 {
-            facts.begin_attempt(
-                attempt,
-                &LogBuffer::defaults(),
-                &Default::default(),
-                attempt - 1,
+            let scope = CaptureScope::default();
+            assert_eq!(
+                facts.begin_attempt(&LogBuffer::defaults(), &scope),
+                Some(attempt)
             );
-            facts.stream_started(attempt, attempt - 1);
-            facts.exited(Some(17), &"失".repeat(1000), attempt);
+            assert_eq!(facts.stream_started(), Some(attempt));
+            facts.next_record(None).unwrap();
+            facts.exited(Some(17), &"失".repeat(1000));
         }
         facts.retention_removed(40);
-        facts.view_cleared(60, 100);
+        facts.view_cleared(60);
         let snapshot = facts.snapshot("reconnecting");
         assert_eq!(snapshot.completeness, "partial");
         assert_eq!(snapshot.known_gaps[0]["count"], 100);
         assert_eq!(snapshot.recent_observations.len(), 64);
         assert_eq!(snapshot.omitted_observations, 237);
         assert!(serde_json::to_vec(&snapshot).unwrap().len() < 64 * 2048);
-        assert_eq!(facts.retention_removed, 40);
-        assert_eq!(facts.cleared_records, 60);
+        assert_eq!(facts.omitted(), 100);
+        let last = snapshot.recent_observations.last().unwrap();
+        for key in ["attempt", "segment", "after_seq"] {
+            assert_eq!(last[key], 100);
+        }
     }
 
     #[test]
     fn final_stop_is_not_an_interruption_but_resume_has_unknown_gap() {
-        let mut facts = CaptureFacts::default();
-        facts.begin_attempt(1, &LogBuffer::defaults(), &Default::default(), 0);
-        facts.stream_started(1, 0);
-        facts.stop_requested("user_pause", 10);
-        facts.stop_requested("user_pause", 10);
-        facts.exited(None, "host stopped", 11);
+        let mut facts = Session::default();
+        facts
+            .begin_attempt(&LogBuffer::defaults(), &Default::default())
+            .unwrap();
+        facts.stream_started().unwrap();
+        facts.stop_requested("user_pause");
+        facts.stop_requested("user_pause");
+        facts.exited(None, "host stopped");
         assert!(facts.snapshot("paused").known_gaps.is_empty());
-        facts.begin_attempt(2, &[LogBuffer::Crash], &Default::default(), 11);
-        facts.exited(Some(1), "permission denied", 11);
+        facts
+            .begin_attempt(&[LogBuffer::Crash], &Default::default())
+            .unwrap();
+        facts.exited(Some(1), "permission denied");
         let snapshot = facts.snapshot("failed");
         assert_eq!(snapshot.completeness, "partial");
         assert_eq!(snapshot.known_gaps.len(), 2);
@@ -217,13 +212,17 @@ mod tests {
 
     #[test]
     fn started_arriving_after_stop_request_still_records_resume_gap() {
-        let mut facts = CaptureFacts::default();
-        facts.begin_attempt(1, &LogBuffer::defaults(), &Default::default(), 0);
-        facts.stop_requested("user_pause", 0);
-        facts.stream_started(1, 0);
-        facts.exited(None, "stopped after draining", 2);
+        let mut facts = Session::default();
+        facts
+            .begin_attempt(&LogBuffer::defaults(), &Default::default())
+            .unwrap();
+        facts.stop_requested("user_pause");
+        facts.stream_started().unwrap();
+        facts.exited(None, "stopped after draining");
         assert!(facts.snapshot("paused").known_gaps.is_empty());
-        facts.begin_attempt(2, &LogBuffer::defaults(), &Default::default(), 2);
+        facts
+            .begin_attempt(&LogBuffer::defaults(), &Default::default())
+            .unwrap();
         assert!(
             facts
                 .snapshot("starting")

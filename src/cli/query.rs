@@ -500,7 +500,9 @@ mod tests {
     fn readiness_mark_uses_the_returned_status_even_if_another_batch_is_visible() {
         let dir = tempfile::tempdir().unwrap();
         let mut session = Session::default();
-        session.begin_attempt().unwrap();
+        session
+            .begin_attempt(&[LogBuffer::Main], &CaptureScope::default())
+            .unwrap();
         session.stream_started().unwrap();
         let header = DocumentHeader::live(session.id(), "TEST".into(), vec![LogBuffer::Main]);
         let mut file = File::create(dir.path().join("logs.jsonl")).unwrap();

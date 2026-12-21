@@ -15,8 +15,10 @@ cargo tree --locked -p ciallogcat-cli -e normal
 1. Discover the executable and authorized devices through `adb`. Choose typed
    buffers and build a validated `capture_scope::CaptureScope`. The history
    request and the host's memory or capture budgets are independent.
-2. Maintain a `session::Session` for the lifetime of the document. Allocate
-   an attempt before spawning and a segment on confirmed start. Assign the
+2. Maintain a `session::Session` for the lifetime of the document. Call
+   `begin_attempt(&buffers, &scope)` before spawning, then `stream_started()`
+   on confirmed start. Each observation uses that session’s current sequence,
+   attempt and segment. Assign the
    next record identity as each row is admitted. Retain the allocator across
    retries, pauses, local clears and eviction.
 3. Use `adb::start_logcat_with_scope` with a bounded event channel and a
