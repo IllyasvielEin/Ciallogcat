@@ -9,7 +9,7 @@ use ciallogcat::{
     document::{CaptureStatus, DocumentHeader, Summary},
     model::LogEntry,
     process_names::ProcessNames,
-    session::Session,
+    session::{Session, SessionId},
 };
 use std::{
     process::{Command, Stdio},
@@ -27,27 +27,19 @@ pub(super) struct Config {
     pub max_bytes: u64,
 }
 
-pub(super) fn execute(cmd: &str, mut a: Args, config: Config) -> Result<()> {
+pub(super) fn execute(cmd: &str, path: Option<String>, config: Config) -> Result<()> {
     let mut dir = PathBuf::new();
-    let sink: Box<dyn Write + Send> = match cmd {
-        "start" => return start(a),
-        "__worker" => {
-            dir = PathBuf::from(a.required("session-dir")?);
-            a.done()?;
+    let sink: Box<dyn Write + Send> = match (cmd, path.as_deref()) {
+        ("start", _) => return start(path),
+        ("__worker", Some(path)) => {
+            dir = std::path::absolute(path)?;
             if !dir.symlink_metadata()?.is_dir() {
                 return Err(invalid("invalid directory"));
             }
             Box::new(new_file(&dir.join("logs.jsonl"))?)
         }
-        _ => {
-            let path = a.take("output").unwrap_or_else(|| "-".into());
-            a.done()?;
-            if path == "-" {
-                Box::new(io::stdout())
-            } else {
-                Box::new(new_file(Path::new(&path))?)
-            }
-        }
+        (_, None | Some("-")) => Box::new(io::stdout()),
+        (_, Some(path)) => Box::new(new_file(Path::new(path))?),
     };
     let mut status = Status {
         session_dir: dir,
@@ -72,39 +64,27 @@ pub(super) fn execute(cmd: &str, mut a: Args, config: Config) -> Result<()> {
     result
 }
 
-fn start(mut a: Args) -> Result<()> {
-    let specified = a.take("session-dir");
-    a.done()?;
+fn start(specified: Option<String>) -> Result<()> {
     let mut cmd = Command::new(std::env::current_exe()?);
     cmd.arg("__worker").args(std::env::args_os().skip(2));
-    let dir = if let Some(path) = specified {
-        #[cfg(unix)]
-        let result = {
-            use std::os::unix::fs::DirBuilderExt;
-            fs::DirBuilder::new().mode(0o700).create(&path)
-        };
-        #[cfg(not(unix))]
-        let result = fs::create_dir(&path);
-        result.map_err(|e| {
-            if e.kind() == io::ErrorKind::AlreadyExists {
-                error("session_exists", e, 3)
-            } else {
-                e.into()
-            }
-        })?;
-        std::path::absolute(path)?
-    } else {
-        let mut builder = tempfile::Builder::new();
-        builder.prefix("ciallogcat-");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            builder.permissions(fs::Permissions::from_mode(0o700));
-        }
-        let dir = std::path::absolute(builder.tempdir()?.keep())?;
-        cmd.arg("--session-dir").arg(&dir);
-        dir
+    let path = specified.map(PathBuf::from).unwrap_or_else(|| {
+        let name = format!("ciallogcat-{}", SessionId::new_v4());
+        let path = std::env::temp_dir().join(name);
+        cmd.arg("--session-dir").arg(&path);
+        path
+    });
+    let dir = std::path::absolute(path)?;
+    #[cfg(unix)]
+    let create = {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(&dir)
     };
+    #[cfg(not(unix))]
+    let create = fs::create_dir(&dir);
+    create.map_err(|e| match e.kind() {
+        io::ErrorKind::AlreadyExists => error("session_exists", e, 3),
+        _ => e.into(),
+    })?;
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -129,7 +109,6 @@ fn start(mut a: Args) -> Result<()> {
             }
             if status.readiness.is_some() && status.bytes > 0 {
                 let mut response = serde_json::to_value(&status)?;
-                response["session_dir"] = json!(dir);
                 response["mark"] = query::mark(&dir, &status)?.into();
                 return emit(&response);
             }

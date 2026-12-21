@@ -25,6 +25,23 @@ fn help_version_and_argument_errors_never_need_adb() {
     }
     assert_eq!(s.ok(&["--version"])["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(s.fail(&["unknown"]), "invalid_arguments");
+    for name in ["start", "capture"] {
+        let mut cmd = s.command();
+        cmd.current_dir(s.dir())
+            .args([name, "--serial=TEST", "--typo=1"]);
+        for key in [
+            "ADB",
+            "ANDROID_SDK_ROOT",
+            "ANDROID_HOME",
+            "HOME",
+            "LOCALAPPDATA",
+            "PATH",
+        ] {
+            cmd.env_remove(key);
+        }
+        let output = s.exec(&mut cmd);
+        assert_eq!(output.code, 2, "{}", output.stderr);
+    }
     for args in [
         &["--max-bytes=8191"][..],
         &["--duration-secs=0"],

@@ -160,6 +160,12 @@ impl Args {
         }
         Ok(value)
     }
+    fn adb(mut self) -> Result<PathBuf> {
+        let path = self.take("adb").map(PathBuf::from);
+        self.done()?;
+        path.or_else(adb::find_adb)
+            .ok_or_else(|| error("adb_unavailable", "provide --adb PATH", 4))
+    }
     fn done(&self) -> Result<()> {
         if let Some(k) = self.0.keys().next() {
             return Err(usage(format!("unexpected option --{k}")));
@@ -188,17 +194,8 @@ fn execute() -> Result<()> {
         "get" | "context" | "query" | "crashes" | "index" => query::run(&cmd, a),
         "stop" | "status" => session_management::manage(&cmd, a),
         "devices" | "diagnose" | "capture" | "start" | "__worker" => {
-            let path = a.take("adb").map(PathBuf::from);
-            if cmd != "devices" && cmd != "diagnose" {
-                a.choice("transport", "text")?;
-            }
-            let find = || {
-                path.or_else(adb::find_adb)
-                    .ok_or_else(|| error("adb_unavailable", "provide --adb PATH", 4))
-            };
             if cmd == "devices" {
-                a.done()?;
-                let devices = adb::devices(find()?, signal()?.as_ref())
+                let devices = adb::devices(a.adb()?, signal()?.as_ref())
                     .map_err(|e| error("adb_error", e, 4))?;
                 return emit(&json!({"type":"devices","devices":devices}));
             }
@@ -219,10 +216,10 @@ fn execute() -> Result<()> {
                 let per_probe =
                     Duration::from_millis(a.number("probe-timeout-ms", 2000, 1, 60000)?);
                 let cap = a.number("max-output-bytes", 16384, 1, 65536)?;
-                a.done()?;
+                let adb = a.adb()?;
                 let cancel = signal()?;
                 emit(&ciallogcat::diagnostics::collect(
-                    &find()?,
+                    &adb,
                     &serial,
                     &buffers,
                     timeout,
@@ -235,12 +232,18 @@ fn execute() -> Result<()> {
                 }
                 return Ok(());
             }
+            a.choice("transport", "text")?;
             let scope = CaptureScope::from_inputs(
                 a.has("dump"),
                 a.take("tail").as_deref(),
                 a.take("since").as_deref(),
             )
             .map_err(usage)?;
+            let target = match cmd.as_str() {
+                "capture" => a.take("output"),
+                "__worker" => Some(a.required("session-dir")?),
+                _ => a.take("session-dir"),
+            };
             let config = capture::Config {
                 serial,
                 buffers,
@@ -248,9 +251,9 @@ fn execute() -> Result<()> {
                 duration_secs: a.number("duration-secs", 600, 1, 86400)?,
                 max_entries: a.number("max-entries", 10_000_000, 1, 10_000_000)?,
                 max_bytes: a.number("max-bytes", 1 << 30, 8192, 1 << 30)?,
-                adb: find()?,
+                adb: a.adb()?,
             };
-            capture::execute(&cmd, a, config)
+            capture::execute(&cmd, target, config)
         }
         _ => Err(usage(format!("unknown command: {cmd}"))),
     }
