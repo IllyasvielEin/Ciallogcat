@@ -6,7 +6,7 @@ use ciallogcat::WakeSignal;
 use ciallogcat::adb::{devices, parse_logcat_line};
 use ciallogcat::filter::{FilterSpec, compile_matcher, entry_matches, scan};
 use ciallogcat::log_store::LogStore;
-use ciallogcat::model::{Level, LogEntry, LogEntryKind};
+use ciallogcat::model::{Level, Level::*, LogEntry, LogEntryKind::*};
 use ciallogcat::worker::Worker;
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -25,71 +25,57 @@ fn spec(package: &str, level: Level, query: &str, regex: bool, case: bool) -> Fi
 
 #[test]
 fn public_parser_preserves_threadtime_and_fallback_contract() {
-    for (line, time, pid, tid, level, tag, message, kind) in [
+    for (time, pid, tid, priority, level, tag, message) in [
         (
-            "10-16 09:00:01.1 123 456 I 标签: café 雪 🚀",
             "10-16 09:00:01.1",
             123,
             456,
-            Level::Info,
+            'I',
+            Info,
             "标签",
             "café 雪 🚀",
-            LogEntryKind::Log,
         ),
+        ("2026-10-16 09:00:01.123456", 7, 8, 'A', Fatal, "Fatal", ""),
         (
-            "2026-10-16 09:00:01.123456 7 8 A Fatal: ",
-            "2026-10-16 09:00:01.123456",
-            7,
-            8,
-            Level::Fatal,
-            "Fatal",
-            "",
-            LogEntryKind::Log,
-        ),
-        (
-            "--------- beginning of main",
-            "",
+            "10-16 09:00:01.123",
             0,
             0,
-            Level::Info,
-            "logcat",
-            "--------- beginning of main",
-            LogEntryKind::Marker,
-        ),
-        (
-            " unexpected text ",
-            "",
-            0,
-            0,
-            Level::Info,
-            "logcat",
-            " unexpected text ",
-            LogEntryKind::Unparsed,
+            'I',
+            Info,
+            "Kernel",
+            "parsed pid zero",
         ),
     ] {
-        let entry = parse_logcat_line(line).unwrap();
+        let line = format!("{time} {pid} {tid} {priority} {tag}: {message}");
+        let entry = parse_logcat_line(&line).unwrap();
+        assert_eq!(entry.kind, Log);
         assert_eq!(entry.time.as_ref(), time);
         assert_eq!((entry.pid, entry.tid, entry.level), (pid, tid, level));
         assert_eq!(entry.tag.as_ref(), tag);
         assert_eq!(entry.message.as_ref(), message);
         assert!(entry.process.is_none());
-        assert_eq!(entry.kind, kind);
     }
     assert!(parse_logcat_line(" \t").is_none());
-    assert_eq!(
-        parse_logcat_line("10-16 09:00:01.123 0 0 I Kernel: parsed pid zero")
-            .unwrap()
-            .kind,
-        LogEntryKind::Log
-    );
-    for line in [
-        "10-16 09:00:01.123 1 2 S Tag: silent",
-        "10-16 09:00:01.123 4294967296 2 I Tag: overflowing pid",
-        "10-16 09:00:01.123 1 4294967296 I Tag: overflowing tid",
+    for (line, kind) in [
+        ("--------- beginning of main", Marker),
+        (" unexpected text ", Unparsed),
+        ("10-16 09:00:01.123 1 2 S Tag: silent", Unparsed),
+        (
+            "10-16 09:00:01.123 4294967296 2 I Tag: overflowing pid",
+            Unparsed,
+        ),
+        (
+            "10-16 09:00:01.123 1 4294967296 I Tag: overflowing tid",
+            Unparsed,
+        ),
     ] {
         let entry = parse_logcat_line(line).unwrap();
-        assert_eq!(entry.kind, LogEntryKind::Unparsed, "{line:?}");
+        assert_eq!(entry.kind, kind, "{line:?}");
         assert_eq!(entry.message.as_ref(), line);
+        assert_eq!((entry.pid, entry.tid, entry.level), (0, 0, Info));
+        assert_eq!(entry.time.as_ref(), "");
+        assert_eq!(entry.tag.as_ref(), "logcat");
+        assert!(entry.process.is_none());
     }
 }
 
@@ -97,37 +83,17 @@ fn public_parser_preserves_threadtime_and_fallback_contract() {
 fn structural_rows_have_no_log_metadata_but_keep_message_and_default_level_filters() {
     let marker = LogEntry::marker("--------- beginning of crash");
     let unparsed = LogEntry::unparsed("unrecognized device output");
-    let log = LogEntry::new("", 42, 42, "Tag", Level::Info, "unknown process");
-    for (filter, expected) in [
-        (
-            spec("", Level::Verbose, "", false, false),
-            [true, true, true],
-        ),
-        (
-            spec("", Level::Verbose, "crash", false, false),
-            [true, false, false],
-        ),
-        (
-            spec("", Level::Verbose, "device", false, false),
-            [false, true, false],
-        ),
-        (
-            spec("", Level::Verbose, "missing", false, false),
-            [false, false, false],
-        ),
-        (
-            spec("com.example.app", Level::Verbose, "", false, false),
-            [false, false, false],
-        ),
-        (
-            spec("", Level::Info, "", false, false),
-            [false, false, true],
-        ),
-        (
-            spec("", Level::Warn, "", false, false),
-            [false, false, false],
-        ),
+    let log = LogEntry::new("", 42, 42, "Tag", Info, "unknown process");
+    for (package, level, query, expected) in [
+        ("", Verbose, "", [true, true, true]),
+        ("", Verbose, "crash", [true, false, false]),
+        ("", Verbose, "device", [false, true, false]),
+        ("", Verbose, "missing", [false, false, false]),
+        ("com.example.app", Verbose, "", [false, false, false]),
+        ("", Info, "", [false, false, true]),
+        ("", Warn, "", [false, false, false]),
     ] {
+        let filter = spec(package, level, query, false, false);
         let matcher = compile_matcher(&filter).unwrap();
         assert_eq!(
             [&marker, &unparsed, &log].map(|entry| entry_matches(entry, &filter, matcher.as_ref())),
@@ -135,7 +101,7 @@ fn structural_rows_have_no_log_metadata_but_keep_message_and_default_level_filte
         );
     }
     for (include, exclude) in [("logcat", ""), ("", "Absent")] {
-        let mut filter = spec("", Level::Verbose, "", false, false);
+        let mut filter = spec("", Verbose, "", false, false);
         filter.tag_include = include.into();
         filter.tag_exclude = exclude.into();
         assert!(!entry_matches(&marker, &filter, None));
@@ -152,41 +118,28 @@ fn structural_rows_have_no_log_metadata_but_keep_message_and_default_level_filte
 #[test]
 fn public_filter_matches_expected_corpus_with_noop_wake() {
     let mut store = LogStore::default();
+    let app = "com.example.app";
+    let failure = "request failed";
     for (level, process, tag, message) in [
+        (Info, Some(app), "Tag", "literal .* café"),
         (
-            Level::Info,
-            Some("com.example.app"),
-            "Tag",
-            "literal .* café",
-        ),
-        (
-            Level::Warn,
+            Warn,
             Some("com.example.app:worker"),
             "Tag",
             "Request FAILED",
         ),
-        (
-            Level::Error,
-            Some("com.example.app2"),
-            "Tag",
-            "request failed",
-        ),
-        (Level::Debug, None, "Tag", "Request failed"),
-        (Level::Fatal, Some("com.example.app"), "needle", "complete"),
-        (
-            Level::Warn,
-            Some("com.example.app"),
-            "Tag",
-            "request failed",
-        ),
+        (Error, Some("com.example.app2"), "Tag", failure),
+        (Debug, None, "Tag", "Request failed"),
+        (Fatal, Some(app), "needle", "complete"),
+        (Warn, Some(app), "Tag", failure),
     ] {
         let mut entry = LogEntry::new("", 1, 2, tag, level, message);
         entry.process = process.map(Arc::from);
         store.push(entry);
     }
-    let entries = Arc::new(store.clone());
+    let entries = store.clone();
     store.drain_front(1);
-    let mut next = LogEntry::new("", 1, 2, "Tag", Level::Warn, "request failed");
+    let mut next = LogEntry::new("", 1, 2, "Tag", Warn, "request failed");
     next.process = Some(Arc::from("unrelated.app"));
     store.push(next);
     assert_eq!(store[5].process_name(), "unrelated.app");
@@ -194,45 +147,25 @@ fn public_filter_matches_expected_corpus_with_noop_wake() {
     assert_eq!(entries.len(), 6, "filter snapshot stays immutable");
     let mut worker = Worker::default();
     let cases = [
-        (spec("", Level::Verbose, ".*", false, false), vec![0]),
+        ("", Verbose, ".*", false, false, vec![0]),
+        ("", Verbose, ".*", true, false, vec![0, 1, 2, 3, 4, 5]),
+        (" com.example.app ", Warn, failure, true, false, vec![1, 5]),
+        (app, Warn, failure, false, true, vec![5]),
+        (app, Error, "", false, false, vec![4]),
         (
-            spec("", Level::Verbose, ".*", true, false),
-            vec![0, 1, 2, 3, 4, 5],
-        ),
-        (
-            spec(
-                " com.example.app ",
-                Level::Warn,
-                "request failed",
-                true,
-                false,
-            ),
-            vec![1, 5],
-        ),
-        (
-            spec(
-                "com.example.app",
-                Level::Warn,
-                "request failed",
-                false,
-                true,
-            ),
-            vec![5],
-        ),
-        (
-            spec("com.example.app", Level::Error, "", false, false),
-            vec![4],
-        ),
-        (
-            spec("", Level::Verbose, "Request failed", false, false),
+            "",
+            Verbose,
+            "Request failed",
+            false,
+            false,
             vec![1, 2, 3, 5],
         ),
-        (
-            spec("", Level::Verbose, "needle|com.example.app", true, false),
-            vec![],
-        ),
+        ("", Verbose, "needle|com.example.app", true, false, vec![]),
     ];
-    for (generation, (spec, expected)) in cases.into_iter().enumerate() {
+    for (generation, (package, level, query, regex, case, expected)) in
+        cases.into_iter().enumerate()
+    {
+        let spec = spec(package, level, query, regex, case);
         let matcher = compile_matcher(&spec).unwrap();
         let synchronous: Vec<_> = entries
             .iter()
@@ -241,11 +174,7 @@ fn public_filter_matches_expected_corpus_with_noop_wake() {
             .map(|(index, _)| index)
             .collect();
         assert_eq!(synchronous, expected, "case {generation}");
-        worker.submit(
-            WakeSignal::default(),
-            (entries.as_ref().clone(), spec, 17),
-            scan,
-        );
+        worker.submit(WakeSignal::default(), (entries.clone(), spec, 17), scan);
         let deadline = Instant::now() + WAIT;
         let result = loop {
             if let Some(result) = worker.take() {
@@ -271,7 +200,7 @@ fn filter_wakes_after_publication_and_recovers_after_bad_regex() {
     let mut store = LogStore::default();
     store.push(LogEntry::marker("needle"));
     for (query, valid) in [("[", false), ("needle", true)] {
-        let filter = spec("", Level::Verbose, query, true, false);
+        let filter = spec("", Verbose, query, true, false);
         worker.submit(wake.clone(), (store.clone(), filter, 0), scan);
         rx.recv_timeout(WAIT).unwrap();
         let result = worker.take().unwrap();
