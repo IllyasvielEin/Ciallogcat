@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use ciallogcat::WakeSignal;
-use ciallogcat::adb::{BackendEvent, parse_logcat_line, spawn_device_query};
+use ciallogcat::adb::{devices, parse_logcat_line};
 use ciallogcat::filter::{FilterSpec, compile_matcher, entry_matches, scan};
 use ciallogcat::log_store::LogStore;
 use ciallogcat::model::{Level, LogEntry, LogEntryKind};
@@ -287,14 +287,11 @@ fn filter_wakes_after_publication_and_recovers_after_bad_regex() {
 
 #[test]
 fn backend_callback_can_receive_already_published_event() {
-    let (event_tx, event_rx) = mpsc::sync_channel(1);
-    let event_rx = Mutex::new(event_rx);
+    let worker = Arc::new(Mutex::new(Worker::default()));
+    let listener = Arc::clone(&worker);
     let (observed_tx, observed_rx) = mpsc::channel();
     let wake = WakeSignal::new(move || {
-        let published_error = matches!(
-            event_rx.lock().unwrap().try_recv(),
-            Ok(BackendEvent::Devices(Err(_)))
-        );
+        let published_error = matches!(listener.lock().unwrap().take(), Some(Err(_)));
         observed_tx.send(published_error).unwrap();
     });
     // A nonexistent child path is deterministic on every platform and exercises
@@ -303,7 +300,7 @@ fn backend_callback_can_receive_already_published_event() {
         .unwrap()
         .join("not-an-adb-executable");
     assert!(!missing.exists());
-    spawn_device_query(missing, event_tx, wake.clone());
+    worker.lock().unwrap().submit(wake, missing, devices);
     assert!(
         observed_rx.recv_timeout(WAIT).unwrap(),
         "event must precede wake"

@@ -71,6 +71,14 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    pub fn adb(&self) -> Option<PathBuf> {
+        if self.adb_path.is_empty() {
+            ciallogcat::adb::find_adb()
+        } else {
+            Some(PathBuf::from(&self.adb_path))
+        }
+    }
+
     pub fn theme_choice(&self) -> ThemeChoice {
         self.theme.unwrap_or(if self.dark {
             ThemeChoice::Dark

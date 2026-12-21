@@ -166,8 +166,9 @@ pub struct Live {
     pub draft: ScopeDraft,
     pub buffers: Vec<LogBuffer>,
     pub error: Option<String>,
-    pub querying: bool,
-    pub tx: mpsc::SyncSender<BackendEvent>,
+    pub discovery: Worker<Result<Vec<DeviceInfo>, String>>,
+    pub package_query: Worker<Result<Vec<String>, String>>,
+    tx: mpsc::SyncSender<BackendEvent>,
     rx: mpsc::Receiver<BackendEvent>,
     wake: WakeSignal,
     discover: Instant,
@@ -188,7 +189,8 @@ impl Live {
             draft: ScopeDraft::from(&cfg.capture_scope),
             buffers: cfg.buffers.clone(),
             error: None,
-            querying: false,
+            discovery: Default::default(),
+            package_query: Default::default(),
             tx,
             rx,
             wake,
@@ -225,23 +227,25 @@ impl Live {
             Status::Failed(e) => i18n::localize_message(e),
         }
     }
-    pub fn refresh(&mut self) {
-        if !self.querying
-            && let Some(adb) = &self.adb
-        {
-            self.querying = true;
+    pub fn refresh(&mut self, adb: Option<PathBuf>) {
+        if self.adb != adb {
+            self.discovery.cancel();
+            self.devices.clear();
+            self.package_query.cancel();
+            self.packages.clear();
+            self.adb.clone_from(&adb);
+            self.packages();
+        }
+        if let Some(path) = adb {
             self.discover = Instant::now() + Duration::from_secs(2);
-            adb::spawn_device_query(adb.clone(), self.tx.clone(), self.wake.clone());
+            self.discovery.submit(self.wake.clone(), path, adb::devices);
         }
     }
     pub fn packages(&mut self) {
         if let (Some(adb), Some(serial)) = (&self.adb, &self.device) {
-            adb::spawn_package_query(
-                adb.clone(),
-                serial.clone(),
-                self.tx.clone(),
-                self.wake.clone(),
-            );
+            let request = (adb.clone(), serial.clone());
+            self.package_query
+                .submit(self.wake.clone(), request, adb::packages);
         }
     }
     pub fn request(&mut self, intent: Intent) {
@@ -257,6 +261,7 @@ impl Live {
         if closing {
             self.device = None;
             self.packages.clear();
+            self.package_query.cancel();
         }
         self.wake.notify();
     }
@@ -310,7 +315,7 @@ impl Live {
             }
         }
     }
-    fn log(&mut self, id: u64, event: LogcatEvent, view: &mut View) {
+    fn log(&mut self, id: u64, event: LogcatEvent, view: &mut View, package: &str) {
         if self.ctrl.active != Some(id) {
             return;
         }
@@ -342,6 +347,19 @@ impl Live {
                 }
             }
             _ if !own => (),
+            LogcatEvent::Processes(sample) => {
+                if self.ctrl.is_stopping() {
+                    return;
+                }
+                s.names.update_ps(sample);
+                if s.names.sample().is_empty() {
+                    s.watch.invalidate();
+                } else {
+                    for change in s.watch.observe(package, s.names.sample()) {
+                        s.facts.process_observation(json!(change), seq);
+                    }
+                }
+            }
             LogcatEvent::Started => {
                 self.ctrl.started(id, now);
                 if let Some(segment) = s.session.stream_started() {
@@ -373,55 +391,22 @@ impl Live {
             }
         }
     }
-    fn event(&mut self, event: BackendEvent, view: &mut View, cfg: &AppConfig) {
-        match event {
-            BackendEvent::Devices(result) => {
-                self.querying = false;
-                match result {
-                    Ok(list) => self.devices = list,
-                    Err(e) => self.error = Some(e),
-                }
-            }
-            BackendEvent::Packages { serial, result } => {
-                if Some(&serial) == self.device.as_ref() {
-                    match result {
-                        Ok(names) => self.packages = names,
-                        Err(e) => self.error = Some(e),
-                    }
-                }
-            }
-            BackendEvent::Processes {
-                session_id,
-                result,
-                observed_from,
-                observed_until,
-                ..
-            } => {
-                let s = &mut self.source;
-                if self.ctrl.active != Some(session_id)
-                    || self.owner != Some(s.session.id())
-                    || self.ctrl.is_stopping()
-                {
-                    return;
-                }
-                s.names
-                    .update_ps(result.ok(), observed_from, observed_until);
-                if s.names.sample().is_empty() {
-                    s.watch.invalidate();
-                } else {
-                    for change in s.watch.observe(&cfg.filter.package, s.names.sample()) {
-                        s.facts
-                            .process_observation(json!(change), s.session.last_seq());
-                    }
-                }
-            }
-            BackendEvent::Logcat { session_id, event } => self.log(session_id, event, view),
-        }
-    }
     pub fn poll(&mut self, ctx: &egui::Context, view: &mut View, cfg: &AppConfig) {
+        if let Some(devices) = self.discovery.take() {
+            match devices {
+                Ok(list) => self.devices = list,
+                Err(e) => self.error = Some(e),
+            }
+        }
+        if let Some(packages) = self.package_query.take() {
+            match packages {
+                Ok(list) => self.packages = list,
+                Err(e) => self.error = Some(e),
+            }
+        }
         let deadline = Instant::now() + Duration::from_millis(4);
-        while let Ok(event) = self.rx.try_recv() {
-            self.event(event, view, cfg);
+        while let Ok((id, event)) = self.rx.try_recv() {
+            self.log(id, event, view, &cfg.filter.package);
             if Instant::now() >= deadline {
                 ctx.request_repaint();
                 break;
@@ -429,10 +414,10 @@ impl Live {
         }
         let now = Instant::now();
         let wake = |at: Instant| ctx.request_repaint_after(at.saturating_duration_since(now));
-        if now >= self.discover {
-            self.refresh();
-        }
-        if !self.querying && self.adb.is_some() {
+        if !self.discovery.busy() && self.adb.is_some() {
+            if now >= self.discover {
+                self.refresh(self.adb.clone());
+            }
             wake(self.discover);
         }
         if let Some(id) = self.ctrl.poll(now, self.available() && self.adb.is_some()) {
@@ -531,7 +516,7 @@ mod tests {
             &live.source.scope,
             live.source.session.last_seq(),
         );
-        live.log(id, LogcatEvent::Started, &mut h.app.view);
+        live.log(id, LogcatEvent::Started, &mut h.app.view, "");
         id
     }
     fn row(text: &str) -> LogcatEvent {
@@ -551,25 +536,25 @@ mod tests {
         let first = simulate(&mut h);
         let live = &mut h.app.live;
         let v = &mut h.app.view;
-        live.log(first, row("running"), v);
+        live.log(first, row("running"), v, "");
         live.request(Intent::Paused);
-        live.log(first, row("drain"), v);
-        live.log(first, ended(), v);
-        live.log(first, row("late"), v);
+        live.log(first, row("drain"), v, "");
+        live.log(first, ended(), v, "");
+        live.log(first, row("late"), v, "");
         assert_eq!(v.entries.len(), 2);
         let second = simulate(&mut h);
         let v = &mut h.app.view;
         let live = &mut h.app.live;
-        live.log(first, row("stale"), v);
-        live.log(second, row("resumed"), v);
+        live.log(first, row("stale"), v, "");
+        live.log(second, row("resumed"), v, "");
         let p = v.entries[2].provenance.unwrap();
         assert_eq!((p.seq, p.segment, p.attempt), (3, 2, 2));
         assert_eq!(live.source.facts.snapshot("active").completeness, "partial");
         h.app.switch("another".into());
         let live = &mut h.app.live;
         let v = &mut h.app.view;
-        live.log(second, row("from previous device"), v);
-        live.log(second, ended(), v);
+        live.log(second, row("from previous device"), v, "");
+        live.log(second, ended(), v, "");
         assert!(v.entries.is_empty());
         assert!(live.ctrl.active.is_none());
         assert_eq!(live.source.session.last_seq(), 0);
@@ -582,28 +567,28 @@ mod tests {
         let v = &mut h.app.view;
         let queued = row("queued");
         let now = Instant::now();
-        let sample = |name: &str, session_id| BackendEvent::Processes {
-            serial: "dev".into(),
-            session_id,
-            observed_from: now,
-            observed_until: now,
-            result: Ok([(777, name.into())].into()),
+        let sample = |name: &str| {
+            LogcatEvent::Processes(ciallogcat::process_names::Sample {
+                observed_from: now,
+                observed_until: now,
+                result: Ok([(777, name.into())].into()),
+            })
         };
-        live.event(sample("com.example", id), v, &h.app.cfg);
-        live.log(id, queued, v);
-        live.log(id, row("one"), v);
-        live.event(sample("stale", id + 1), v, &h.app.cfg);
-        live.log(id, row("two"), v);
-        live.event(sample("com.other", id), v, &h.app.cfg);
-        live.log(id, row("three"), v);
+        live.log(id, sample("com.example"), v, "");
+        live.log(id, queued, v, "");
+        live.log(id, row("one"), v, "");
+        live.log(id + 1, sample("stale"), v, "");
+        live.log(id, row("two"), v, "");
+        live.log(id, sample("com.other"), v, "");
+        live.log(id, row("three"), v, "");
         assert!(v.entries[0].process.is_none());
         assert_eq!(v.entries[1].process_name(), "com.example");
         assert_eq!(v.entries[2].process_name(), "com.example");
         assert_eq!(v.entries[3].process_name(), "com.other");
         live.source.scope = CaptureScope::from_inputs(true, None, None).unwrap();
-        live.log(id, row("historical"), v);
+        live.log(id, row("historical"), v, "");
         assert!(v.entries[4].process.is_none());
-        live.log(id, ended(), v);
+        live.log(id, ended(), v, "");
         assert!(!live.requested());
         assert!(live.ctrl.active.is_none());
     }

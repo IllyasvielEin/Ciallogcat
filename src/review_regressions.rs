@@ -1,5 +1,5 @@
 use super::*;
-use adb::{BackendEvent, DeviceInfo};
+use adb::DeviceInfo;
 use ui_test_support::*;
 
 #[test]
@@ -32,21 +32,21 @@ fn discovery_only_applies_packages_from_the_selected_device() {
     let mut h = Harness::new(0);
     let live = &mut h.app.live;
     live.device = Some("active".into());
-    live.tx
-        .send(BackendEvent::Devices(Ok(vec![DeviceInfo {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let wake = WakeSignal::new(move || tx.send(()).unwrap());
+    live.discovery.submit(wake.clone(), (), |_, _| {
+        Ok(vec![DeviceInfo {
             serial: "active".into(),
             state: "device".into(),
             model: None,
             transport: "USB",
-        }])))
-        .unwrap();
-    for serial in ["active", "stale"] {
-        live.tx
-            .send(BackendEvent::Packages {
-                serial: serial.into(),
-                result: Ok(vec![format!("com.{serial}")]),
-            })
-            .unwrap();
+        }])
+    });
+    rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    for serial in ["stale", "active"] {
+        live.package_query
+            .submit(wake.clone(), serial, |s, _| Ok(vec![format!("com.{s}")]));
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
     }
     h.app.poll(&h.ctx);
     assert!(h.app.live.available());
@@ -55,6 +55,16 @@ fn discovery_only_applies_packages_from_the_selected_device() {
     assert!(h.app.live.requested());
     h.action(Action::Toggle);
     assert!(!h.app.live.requested());
+    // A completed response from a previously selected ADB path may still
+    // be unread when a user applies a new (or missing) executable.
+    let live = &mut h.app.live;
+    live.adb = Some("old-adb".into());
+    live.package_query
+        .submit(wake, (), |_, _| Ok(vec!["old.app".into()]));
+    rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    live.refresh(None);
+    h.app.poll(&h.ctx);
+    assert!(h.app.live.devices.is_empty() && h.app.live.packages.is_empty());
     h.action(Action::Disconnect);
     assert!(h.app.live.device.is_none());
     assert!(h.app.live.packages.is_empty());

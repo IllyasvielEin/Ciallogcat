@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use crate::WakeSignal;
 use crate::capture_scope::CaptureScope;
 use crate::model::{Level, LogBuffer, LogEntry, TextLoss};
-use crate::process_names::ProcessNames;
+use crate::process_names::{ProcessNames, Sample};
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct DeviceInfo {
@@ -43,29 +43,14 @@ impl DeviceInfo {
     }
 }
 
-pub enum BackendEvent {
-    Devices(Result<Vec<DeviceInfo>, String>),
-    Packages {
-        serial: String,
-        result: Result<Vec<String>, String>,
-    },
-    Processes {
-        serial: String,
-        session_id: u64,
-        observed_from: Instant,
-        observed_until: Instant,
-        result: Result<HashMap<u32, Arc<str>>, String>,
-    },
-    Logcat {
-        session_id: u64,
-        event: LogcatEvent,
-    },
-}
+/// A monotonic stream ID scopes every event, including process observations.
+pub type BackendEvent = (u64, LogcatEvent);
 
 pub enum LogcatEvent {
     Started,
     Entry(QueuedLogEntry),
     Stderr(String),
+    Processes(Sample),
     /// Final event for this attempt: the child has been reaped and both pipe
     /// readers have finished sending. No more events for it follow this one.
     Exited {
@@ -219,47 +204,26 @@ fn parse_scoop_shim_target(config: &str) -> Option<PathBuf> {
     })
 }
 
-fn spawn_query(
-    tx: SyncSender<BackendEvent>,
-    wake: WakeSignal,
-    query: impl FnOnce() -> BackendEvent + Send + 'static,
-) {
-    thread::spawn(move || {
-        let _ = tx.send(query());
-        wake.notify();
-    });
+pub fn devices(adb: PathBuf, cancel: &AtomicBool) -> Result<Vec<DeviceInfo>, String> {
+    run_adb(&adb, &["devices", "-l"], cancel).map(|text| parse_devices(&text))
 }
-pub fn devices(adb: &Path) -> Result<Vec<DeviceInfo>, String> {
-    run_adb(adb, &["devices", "-l"]).map(|text| parse_devices(&text))
+
+pub fn packages(
+    (adb, serial): (PathBuf, String),
+    cancel: &AtomicBool,
+) -> Result<Vec<String>, String> {
+    let args = ["-s", &serial, "shell", "pm", "list", "packages", "-3"];
+    run_adb(&adb, &args, cancel).map(|s| parse_packages(&s))
 }
-pub fn spawn_device_query(adb: PathBuf, tx: SyncSender<BackendEvent>, wake: WakeSignal) {
-    spawn_query(tx, wake, move || BackendEvent::Devices(devices(&adb)));
-}
-pub fn spawn_package_query(
-    adb: PathBuf,
-    serial: String,
-    tx: SyncSender<BackendEvent>,
-    wake: WakeSignal,
-) {
-    spawn_query(tx, wake, move || {
-        let result = run_adb(
-            &adb,
-            &["-s", &serial, "shell", "pm", "list", "packages", "-3"],
-        )
-        .map(|s| parse_packages(&s));
-        BackendEvent::Packages { serial, result }
-    });
-}
-fn processes(adb: &Path, serial: &str, session_id: u64, stop: &AtomicBool) -> BackendEvent {
+
+fn processes(adb: &Path, serial: &str, stop: &AtomicBool) -> Sample {
     let observed_from = Instant::now();
-    let ps = |args: &[&str]| run_adb_cancel(adb, args, stop).map(|s| parse_processes(&s));
+    let ps = |args: &[&str]| run_adb(adb, args, stop).map(|s| parse_processes(&s));
     let result = match ps(&["-s", serial, "shell", "ps", "-A", "-o", "PID,NAME"]) {
         Ok(m) if !m.is_empty() => Ok(m),
         _ => ps(&["-s", serial, "shell", "ps", "-A"]),
     };
-    BackendEvent::Processes {
-        serial: serial.to_owned(),
-        session_id,
+    Sample {
         observed_from,
         observed_until: Instant::now(),
         result,
@@ -316,8 +280,9 @@ fn stream(
         let (tx, wake, stop) = (tx.clone(), wake.clone(), stopped.clone());
         thread::spawn(move || {
             while !stop.load(Ordering::Acquire) {
+                let sample = processes(&adb, &serial, &stop);
                 if tx
-                    .send(processes(&adb, &serial, session_id, &stop))
+                    .send((session_id, LogcatEvent::Processes(sample)))
                     .is_err()
                 {
                     break;
@@ -328,7 +293,7 @@ fn stream(
         })
     });
     let send = move |event| {
-        let _ = tx.send(BackendEvent::Logcat { session_id, event });
+        let _ = tx.send((session_id, event));
     };
     let output = send.clone();
     let errors = send.clone();
@@ -474,10 +439,7 @@ fn read_bounded_lines(
         emit(&buf, truncated);
     }
 }
-fn run_adb(adb: &Path, args: &[&str]) -> Result<String, String> {
-    run_adb_cancel(adb, args, &AtomicBool::new(false))
-}
-fn run_adb_cancel(adb: &Path, args: &[&str], cancel: &AtomicBool) -> Result<String, String> {
+fn run_adb(adb: &Path, args: &[&str], cancel: &AtomicBool) -> Result<String, String> {
     let report = crate::diagnostics::run(
         adb,
         "query",
@@ -766,7 +728,11 @@ mod tests {
     fn a_current_pid_sample_cannot_name_device_history() {
         let mut names = ProcessNames::default();
         let t = Instant::now();
-        names.update_ps(Some(parse_processes("PID NAME\n42 new.owner")), t, t);
+        names.update_ps(Sample {
+            result: Ok(parse_processes("PID NAME\n42 new.owner")),
+            observed_from: t,
+            observed_until: t,
+        });
         for (dump, tail, since, expected) in [
             (false, None, None, Some("new.owner")),
             (true, None, None, None),
@@ -869,13 +835,7 @@ mod tests {
         handle.stop();
         loop {
             let event = rx.recv_timeout(Duration::from_secs(1)).unwrap();
-            if matches!(
-                event,
-                BackendEvent::Logcat {
-                    event: LogcatEvent::Exited { .. },
-                    ..
-                }
-            ) {
+            if matches!(event, (_, LogcatEvent::Exited { .. })) {
                 break;
             }
         }
@@ -920,14 +880,8 @@ mod tests {
         let mut exited = false;
         while !exited {
             match event_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
-                BackendEvent::Logcat {
-                    session_id: 7,
-                    event: LogcatEvent::Entry(log),
-                } => entry = Some(log.into_inner()),
-                BackendEvent::Logcat {
-                    session_id: 7,
-                    event: LogcatEvent::Exited { .. },
-                } => exited = true,
+                (7, LogcatEvent::Entry(log)) => entry = Some(log.into_inner()),
+                (7, LogcatEvent::Exited { .. }) => exited = true,
                 _ => {}
             }
         }

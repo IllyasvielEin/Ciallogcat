@@ -198,7 +198,8 @@ fn execute() -> Result<()> {
             };
             if cmd == "devices" {
                 a.done()?;
-                let devices = adb::devices(&find()?).map_err(|e| error("adb_error", e, 4))?;
+                let devices = adb::devices(find()?, signal()?.as_ref())
+                    .map_err(|e| error("adb_error", e, 4))?;
                 return emit(&json!({"type":"devices","devices":devices}));
             }
             let serial = a.required("serial")?;

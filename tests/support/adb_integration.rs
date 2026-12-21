@@ -209,11 +209,9 @@ fn receive(rx: &Receiver<BackendEvent>) -> BackendEvent {
 }
 
 fn queries(adb: &Path, scenario: &str) {
-    let (tx, rx) = mpsc::sync_channel(16);
-    spawn_device_query(adb.to_owned(), tx.clone(), WakeSignal::default());
-    let BackendEvent::Devices(devices) = receive(&rx) else {
-        panic!("wrong device event")
-    };
+    let cancel = AtomicBool::new(false);
+    let devices = devices(adb.to_owned(), &cancel);
+    let list = |serial: &str| packages((adb.to_owned(), serial.into()), &cancel);
     if scenario == "query_error" {
         assert!(devices.unwrap_err().contains("query failed"));
     } else {
@@ -240,17 +238,7 @@ fn queries(adb: &Path, scenario: &str) {
                 );
                 assert!(devices.iter().all(DeviceInfo::available));
                 // Explicit selection must propagate the non-first serial.
-                spawn_package_query(
-                    adb.to_owned(),
-                    "192.0.2.1:5555".into(),
-                    tx.clone(),
-                    WakeSignal::default(),
-                );
-                let BackendEvent::Packages { serial, result } = receive(&rx) else {
-                    panic!("wrong package event")
-                };
-                assert_eq!(serial, "192.0.2.1:5555");
-                assert!(!result.unwrap().is_empty());
+                assert!(!list("192.0.2.1:5555").unwrap().is_empty());
                 assert_eq!(&commands()[1][..2], ["-s", "192.0.2.1:5555"]);
                 return;
             }
@@ -261,35 +249,19 @@ fn queries(adb: &Path, scenario: &str) {
             }
         }
     }
-    spawn_package_query(
-        adb.to_owned(),
-        "TEST-USB".into(),
-        tx.clone(),
-        WakeSignal::default(),
-    );
-    let BackendEvent::Packages { serial, result } = receive(&rx) else {
-        panic!("wrong package event")
-    };
-    assert_eq!(serial, "TEST-USB");
+    let result = list("TEST-USB");
     if scenario == "query_error" {
         assert!(result.unwrap_err().contains("query failed"));
     } else {
         assert_eq!(result.unwrap(), ["com.example.alpha", "com.example.zeta"]);
     }
-    let BackendEvent::Processes {
-        serial,
-        session_id,
+    let Sample {
         observed_from,
         observed_until,
         result,
-    } = processes(adb, "TEST-USB", 7, &AtomicBool::new(false))
-    else {
-        panic!("wrong process event")
-    };
-    assert_eq!(session_id, 7);
+    } = processes(adb, "TEST-USB", &cancel);
     assert!(observed_until >= observed_from);
     assert!(Instant::now() >= observed_until);
-    assert_eq!(serial, "TEST-USB");
     if scenario == "query_error" {
         assert!(result.unwrap_err().contains("query failed"));
     } else {
@@ -331,15 +303,14 @@ struct Capture {
 
 impl Capture {
     fn push(&mut self, event: BackendEvent, session: u64) {
-        let BackendEvent::Logcat { session_id, event } = event else {
-            panic!("non-logcat event")
-        };
+        let (session_id, event) = event;
         assert_eq!(
             session_id, session,
             "events must retain their session identity"
         );
         assert!(self.exits.is_empty(), "event arrived after terminal Exited");
         match event {
+            LogcatEvent::Processes(_) => panic!("sampler disabled in stream fixture"),
             LogcatEvent::Started => self.started += 1,
             LogcatEvent::Entry(entry) => self.entries.push(entry.into_inner()),
             LogcatEvent::Stderr(line) => self.stderr.push(line),
@@ -545,10 +516,7 @@ fn burst(adb: &Path, mode: BurstMode) {
             held.len()
         );
         match rx.recv_timeout(Duration::from_millis(300)) {
-            Ok(BackendEvent::Logcat {
-                session_id: 90,
-                event: LogcatEvent::Entry(entry),
-            }) => {
+            Ok((90, LogcatEvent::Entry(entry))) => {
                 bytes += entry.entry.payload_bytes() + std::mem::size_of::<LogEntry>();
                 held.push(entry);
             }
@@ -626,18 +594,17 @@ fn stderr_tail(adb: &Path) {
 }
 
 fn hung_query(adb: &Path) {
-    let (tx, rx) = mpsc::sync_channel(1);
-    spawn_device_query(adb.to_owned(), tx, WakeSignal::default());
+    let (tx, rx) = mpsc::channel();
+    let wake = WakeSignal::new(move || tx.send(()).unwrap());
+    let mut worker = crate::worker::Worker::default();
+    worker.submit(wake, adb.to_owned(), devices);
     assert!(matches!(
         rx.recv_timeout(Duration::from_millis(200)),
         Err(RecvTimeoutError::Timeout)
     ));
-    let BackendEvent::Devices(result) = rx
-        .recv_timeout(Duration::from_secs(6))
-        .expect("production timeout must precede fixture watchdog")
-    else {
-        panic!("wrong query event")
-    };
+    rx.recv_timeout(Duration::from_secs(6))
+        .expect("production timeout must precede fixture watchdog");
+    let result = worker.take().unwrap();
     assert!(result.unwrap_err().contains("timed out after 5 seconds"));
 }
 

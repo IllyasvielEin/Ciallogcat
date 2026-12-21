@@ -267,11 +267,7 @@ struct CiallogcatApp {
 impl CiallogcatApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let cfg = AppConfig::load();
-        let adb = if cfg.adb_path.is_empty() {
-            adb::find_adb()
-        } else {
-            Some(PathBuf::from(&cfg.adb_path))
-        };
+        let adb = cfg.adb();
         Self::with_config(&cc.egui_ctx, cfg, adb)
     }
     fn with_config(ctx: &egui::Context, cfg: AppConfig, adb: Option<PathBuf>) -> Self {
@@ -350,7 +346,7 @@ impl CiallogcatApp {
     }
     fn enabled(&self, a: Action) -> bool {
         match a {
-            Action::Refresh => !self.live.querying,
+            Action::Refresh => !self.live.discovery.busy(),
             Action::Toggle => self.live.requested() || self.live.available(),
             Action::Disconnect => self.live.device.is_some(),
             Action::Clear => !self.view.entries.is_empty() && self.files.opened.is_none(),
@@ -368,12 +364,7 @@ impl CiallogcatApp {
             Toggle if self.live.requested() => self.live.request(Intent::Paused),
             Toggle => self.live.start(),
             Disconnect => self.live.request(Intent::Closed),
-            Refresh => {
-                if self.cfg.adb_path.is_empty() {
-                    self.live.adb = adb::find_adb();
-                }
-                self.live.refresh();
-            }
+            Refresh => self.live.refresh(self.cfg.adb()),
             PauseFollow => self.view.follow = false,
             Follow => {
                 self.leave_context();
@@ -704,12 +695,7 @@ impl CiallogcatApp {
             self.cfg.capture_scope = scope;
             LogBuffer::normalize(&mut self.live.buffers);
             self.cfg.buffers = self.live.buffers.clone();
-            self.live.adb = if self.cfg.adb_path.is_empty() {
-                adb::find_adb()
-            } else {
-                Some(PathBuf::from(&self.cfg.adb_path))
-            };
-            self.live.refresh();
+            self.live.refresh(self.cfg.adb());
             if self.live.requested() {
                 self.live.start();
             }

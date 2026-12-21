@@ -4,7 +4,7 @@ use super::session_management::{Position, Status, read};
 use super::*;
 use ciallogcat::{
     WakeSignal,
-    adb::{BackendEvent, LogcatEvent},
+    adb::LogcatEvent,
     capture_controller::{Controller, Intent, Status as Phase},
     document::{CaptureStatus, DocumentHeader, Summary},
     model::LogEntry,
@@ -346,23 +346,11 @@ fn run(config: Config, status: &mut Status, sink: Box<dyn Write + Send>) -> Resu
                 }
             }
         }
-        let (id, event) = match rx.recv_timeout(Duration::from_millis(10)) {
-            Ok(BackendEvent::Processes {
-                session_id,
-                result,
-                observed_from,
-                observed_until,
-                ..
-            }) => {
-                if Some(session_id) == ctrl.active {
-                    names.update_ps(result.ok(), observed_from, observed_until);
-                }
-                continue;
-            }
-            Ok(BackendEvent::Logcat { session_id, event }) => (session_id, event),
-            _ => continue,
+        let Ok((id, event)) = rx.recv_timeout(Duration::from_millis(10)) else {
+            continue;
         };
         match event {
+            LogcatEvent::Processes(sample) => names.update_ps(sample),
             LogcatEvent::Started => {
                 ctrl.started(id, t);
                 session.stream_started().unwrap();

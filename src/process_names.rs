@@ -26,6 +26,12 @@ pub const PS_HINT_TTL: Duration = Duration::from_secs(2);
 const MAX_STARTED: usize = 4096;
 const MAX_NAME_BYTES: usize = 512;
 
+pub struct Sample {
+    pub result: Result<HashMap<u32, Arc<str>>, String>,
+    pub observed_from: Instant,
+    pub observed_until: Instant,
+}
+
 #[derive(Default)]
 pub struct ProcessNames {
     started: HashMap<u32, Arc<str>>,
@@ -114,15 +120,15 @@ impl ProcessNames {
         self.started.insert(pid, Arc::from(name));
     }
 
-    /// Replace the ps sample. `None` (a failed sample) discards hints. A fresh
-    /// sample that names a PID differently reveals a missed death line.
-    pub fn update_ps(
-        &mut self,
-        sample: Option<HashMap<u32, Arc<str>>>,
-        observed_from: Instant,
-        observed_until: Instant,
-    ) {
-        self.ps = sample
+    /// Discard failed samples. A new name for a PID reveals a missed death.
+    pub fn update_ps(&mut self, sample: Sample) {
+        let Sample {
+            result,
+            observed_from,
+            observed_until,
+        } = sample;
+        self.ps = result
+            .ok()
             .filter(|_| observed_from <= observed_until)
             .unwrap_or_default();
         self.ps.retain(|&pid, name| pid > 0 && valid_name(name));
@@ -232,14 +238,14 @@ mod tests {
         ));
         let from = Instant::now();
         let until = from + Duration::from_millis(50);
-        names.update_ps(
-            Some(HashMap::from([
+        names.update_ps(Sample {
+            result: Ok(HashMap::from([
                 (10, "com.reused".into()),
                 (20, "com.example.app".into()),
             ])),
-            from,
-            until,
-        );
+            observed_from: from,
+            observed_until: until,
+        });
         let mut reused = log(10, "T", "m");
         names.attribute(&mut reused, until, true);
         assert_eq!(reused.process.as_deref(), Some("com.reused"));
@@ -260,7 +266,11 @@ mod tests {
             true,
         );
         assert!(late.process.is_none(), "expired sample");
-        names.update_ps(None, from, until);
+        names.update_ps(Sample {
+            result: Err("failed".into()),
+            observed_from: from,
+            observed_until: until,
+        });
         let mut failed = log(20, "T", "m");
         names.attribute(&mut failed, until, true);
         assert!(failed.process.is_none());
