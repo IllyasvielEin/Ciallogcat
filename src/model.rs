@@ -96,7 +96,9 @@ impl Level {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LogEntryKind {
+    #[serde(rename = "entry")]
     Log,
+    #[serde(rename = "event")]
     Marker,
     Unparsed,
 }
@@ -137,61 +139,8 @@ impl<'a> LogFields<'a> {
 #[serde(rename_all = "snake_case")]
 pub enum ProcessSource {
     PsSnapshot,
-    DeviceProcessCache,
     /// Framework lifecycle lines in the same stream (see `process_names`).
     LogLifecycle,
-}
-
-/// Original Android protobuf values, separate from lossy display fields.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct ProtoEvidence {
-    pub time_sec: u64,
-    pub time_nsec: u64,
-    pub uid: u64,
-    pub pid: u64,
-    pub tid: u64,
-    pub priority: i32,
-    #[serde(with = "binary_base64")]
-    pub raw_payload: Vec<u8>,
-    #[serde(with = "binary_base64")]
-    pub tag_bytes: Vec<u8>,
-    #[serde(with = "binary_base64")]
-    pub message_bytes: Vec<u8>,
-    pub process_name: Option<String>,
-}
-
-impl ProtoEvidence {
-    pub fn memory_bytes(&self) -> usize {
-        self.raw_payload.capacity()
-            + self.tag_bytes.capacity()
-            + self.message_bytes.capacity()
-            + self.process_name.as_ref().map_or(0, String::capacity)
-            + std::mem::size_of::<Self>()
-    }
-}
-
-pub(crate) mod binary_base64 {
-    use base64::{Engine, engine::general_purpose::STANDARD};
-    use serde::{Deserialize, Deserializer, Serializer};
-    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&STANDARD.encode(bytes))
-    }
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
-        let encoded = String::deserialize(deserializer)?;
-        let limit = crate::protobuf::MAX_FRAME_BYTES as usize;
-        if encoded.len() > limit.div_ceil(3) * 4 {
-            return Err(serde::de::Error::custom(
-                "proto base64 exceeds 1 MiB field/frame limit",
-            ));
-        }
-        let bytes = STANDARD.decode(encoded).map_err(serde::de::Error::custom)?;
-        if bytes.len() > limit {
-            return Err(serde::de::Error::custom(
-                "proto bytes exceed 1 MiB field/frame limit",
-            ));
-        }
-        Ok(bytes)
-    }
 }
 
 /// Loss observed by the host text adapter. False does not establish that the
@@ -207,7 +156,6 @@ pub struct LogEntry {
     /// Stable identity and host observation, absent for legacy/unowned input.
     pub provenance: Option<crate::session::RecordIdentity>,
     pub text_loss: Option<TextLoss>,
-    pub proto: Option<Arc<ProtoEvidence>>,
     pub kind: LogEntryKind,
     pub time: Arc<str>,
     pub pid: u32,
@@ -239,7 +187,6 @@ impl LogEntry {
             + self.tag.len()
             + self.message.len()
             + self.process.as_ref().map_or(0, |process| process.len())
-            + self.proto.as_ref().map_or(0, |proto| proto.memory_bytes())
             + 192
     }
 
@@ -254,7 +201,6 @@ impl LogEntry {
         Self {
             provenance: None,
             text_loss: None,
-            proto: None,
             kind: LogEntryKind::Log,
             time: time.into(),
             pid,
@@ -306,41 +252,6 @@ impl LogEntry {
         let mut text = String::new();
         self.append_copy_text(&mut text);
         text
-    }
-
-    /// Exact UTF-8 length of `append_copy_text`, without formatting allocations.
-    /// Rust's minimum field width counts characters, rather than UTF-8 bytes.
-    pub fn copy_text_bytes(&self) -> Option<usize> {
-        fn digits(mut number: u32) -> usize {
-            let mut count = 1;
-            while number >= 10 {
-                number /= 10;
-                count += 1;
-            }
-            count
-        }
-        let Some(fields) = self.log_fields() else {
-            return self
-                .kind
-                .label()
-                .len()
-                .checked_add(3)?
-                .checked_add(self.message.len());
-        };
-        let process = fields.process_name();
-        [
-            fields.time.len(),
-            digits(fields.pid).max(5),
-            digits(fields.tid).max(5),
-            fields.level.short().len(),
-            process.len(),
-            24usize.saturating_sub(process.chars().take(24).count()),
-            fields.tag.len(),
-            self.message.len(),
-            7, // Fixed spaces and the tag's colon-space separator.
-        ]
-        .into_iter()
-        .try_fold(0usize, usize::checked_add)
     }
 
     pub fn append_copy_text(&self, text: &mut String) {
@@ -395,7 +306,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn copy_byte_count_matches_formatter_unicode_padding_and_numeric_widths() {
+    fn clipboard_formatter_preserves_unicode_padding_and_numeric_widths() {
         for process in [
             None,
             Some(""),
@@ -409,7 +320,12 @@ mod tests {
                         let mut entry =
                             LogEntry::new("12:34", pid, tid, "标签", Level::Info, message);
                         entry.process = process.map(Arc::from);
-                        assert_eq!(entry.copy_text_bytes(), Some(entry.copy_text().len()));
+                        let output = entry.copy_text();
+                        assert!(output.ends_with(&format!("标签: {message}")));
+                        assert!(output.contains(&format!(
+                            "{pid:>5} {tid:>5} I {:<24}",
+                            process.unwrap_or("—")
+                        )));
                     }
                 }
             }
@@ -430,7 +346,6 @@ mod tests {
                 assert!(row.matches_package(""));
                 assert!(!row.matches_package("fake.process"));
                 assert_eq!(row.copy_text(), format!("[{}] {message}", kind.label()));
-                assert_eq!(row.copy_text_bytes(), Some(row.copy_text().len()));
                 assert_eq!(row.message.as_ref(), message);
             }
         }

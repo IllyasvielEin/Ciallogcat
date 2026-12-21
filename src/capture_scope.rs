@@ -1,21 +1,10 @@
 //! Validated device history requests, shared by GUI and CLI. These limits are
 //! independent of host duration, retained/output bytes and admitted records.
-use std::fmt;
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
 use crate::model::LogBuffer;
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ScopeError(String);
-
-impl fmt::Display for ScopeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-impl std::error::Error for ScopeError {}
 
 /// Logcat's count is a positive signed 32-bit integer, not a host record budget.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -23,14 +12,12 @@ impl std::error::Error for ScopeError {}
 pub struct RecordCount(u32);
 
 impl TryFrom<u32> for RecordCount {
-    type Error = ScopeError;
+    type Error = String;
     fn try_from(value: u32) -> Result<Self, Self::Error> {
         if (1..=i32::MAX as u32).contains(&value) {
             Ok(Self(value))
         } else {
-            Err(ScopeError(
-                "history count must be between 1 and 2147483647".into(),
-            ))
+            Err("history count must be between 1 and 2147483647".into())
         }
     }
 }
@@ -40,16 +27,14 @@ impl From<RecordCount> for u32 {
     }
 }
 impl FromStr for RecordCount {
-    type Err = ScopeError;
+    type Err = String;
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(ScopeError(
-                "history count must contain only ASCII digits".into(),
-            ));
+            return Err("history count must contain only ASCII digits".to_string());
         }
         value
             .parse::<u32>()
-            .map_err(|_| ScopeError("history count is too large".into()))?
+            .map_err(|_| "history count is too large".to_string())?
             .try_into()
     }
 }
@@ -71,72 +56,40 @@ impl From<DeviceTime> for String {
     }
 }
 impl TryFrom<String> for DeviceTime {
-    type Error = ScopeError;
+    type Error = String;
     fn try_from(value: String) -> Result<Self, Self::Error> {
         value.parse()
     }
 }
 impl FromStr for DeviceTime {
-    type Err = ScopeError;
+    type Err = String;
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        let invalid = || {
-            ScopeError("time must be MM-DD HH:MM:SS.fraction, YYYY-MM-DD HH:MM:SS.fraction, or Unix SECONDS.fraction (1..=9 fractional digits)".into())
-        };
-        // Bound before parsing or allocation, and reject every shell/option
-        // metacharacter, non-ASCII digit and embedded newline.
-        if value.len() > 29
-            || !value
-                .bytes()
-                .all(|b| b.is_ascii_digit() || b"- :.".contains(&b))
+        let invalid="expected MM-DD HH:MM:SS.fraction, YYYY-MM-DD HH:MM:SS.fraction or Unix SECONDS.fraction".to_string();
+        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        if value.len() <= 29
+            && let Some((whole, frac)) = value.split_once('.')
+            && frac.len() <= 9
+            && digits(frac)
         {
-            return Err(invalid());
-        }
-        let (whole, fraction) = value.split_once('.').ok_or_else(invalid)?;
-        if !(1..=9).contains(&fraction.len()) || !fraction.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(invalid());
-        }
-        if whole.bytes().all(|b| b.is_ascii_digit()) {
-            whole.parse::<i64>().map_err(|_| invalid())?;
-        } else {
-            let (date, time) = whole.split_once(' ').ok_or_else(invalid)?;
-            let fields: Vec<_> = date.split('-').collect();
-            let (year, month, day) = match fields.as_slice() {
-                [month, day] => (None, *month, *day),
-                [year, month, day] if year.len() == 4 => (Some(*year), *month, *day),
-                _ => return Err(invalid()),
-            };
-            let digits = |s: &str, len: usize| -> Result<u32, ScopeError> {
-                if s.len() != len || !s.bytes().all(|b| b.is_ascii_digit()) {
-                    return Err(invalid());
-                }
-                s.parse().map_err(|_| invalid())
-            };
-            let year = year.map(|y| digits(y, 4)).transpose()?;
-            if year == Some(0) {
-                return Err(invalid());
+            if digits(whole) && whole.parse::<i64>().is_ok() {
+                return Ok(Self(value.to_owned()));
             }
-            let month = digits(month, 2)?;
-            let day = digits(day, 2)?;
-            let days = match month {
-                1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-                4 | 6 | 9 | 11 => 30,
-                2 if year.is_none_or(|y| y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)) => 29,
-                2 => 28,
-                _ => return Err(invalid()),
+            // Use a leap year to admit Feb 29 for yearless logcat timestamps.
+            let full = if whole.len() == 14 {
+                format!("2000-{whole}")
+            } else {
+                whole.to_owned()
             };
-            let parts: Vec<_> = time.split(':').collect();
-            let [hour, minute, second] = parts.as_slice() else {
-                return Err(invalid());
-            };
-            if !(1..=days).contains(&day)
-                || digits(hour, 2)? > 23
-                || digits(minute, 2)? > 59
-                || digits(second, 2)? > 59
+            if full.len() == 19
+                && full.as_bytes()[10] == b' '
+                && !full.starts_with("0000")
+                && full.parse::<jiff::civil::DateTime>().is_ok()
+                && !full.ends_with(":60")
             {
-                return Err(invalid());
+                return Ok(Self(value.to_owned()));
             }
         }
-        Ok(Self(value.to_owned()))
+        Err(invalid)
     }
 }
 
@@ -171,12 +124,10 @@ impl CaptureScope {
         dump: bool,
         tail: Option<&str>,
         since: Option<&str>,
-    ) -> Result<Self, ScopeError> {
+    ) -> Result<Self, String> {
         let start = match (tail, since) {
             (Some(_), Some(_)) => {
-                return Err(ScopeError(
-                    "history count and time are mutually exclusive".into(),
-                ));
+                return Err("history count and time are mutually exclusive".to_string());
             }
             (Some(n), None) => Some(HistoryStart::Tail(n.parse()?)),
             (None, Some(t)) => Some(HistoryStart::Since(t.parse()?)),
@@ -212,22 +163,20 @@ impl CaptureScope {
 
 /// Comma-separated, exact buffer names. Empty tokens and duplicates are likely
 /// caller mistakes; `all` must stand alone. Defaults use LogBuffer::defaults().
-pub fn parse_buffers(value: &str) -> Result<Vec<LogBuffer>, ScopeError> {
+pub fn parse_buffers(value: &str) -> Result<Vec<LogBuffer>, String> {
     let mut buffers = Vec::new();
     for name in value.split(',') {
         let buffer = LogBuffer::CHOICES
             .into_iter()
             .find(|b| b.name() == name)
-            .ok_or_else(|| {
-                ScopeError("buffers must be main,system,crash,events,radio or all".into())
-            })?;
+            .ok_or_else(|| "buffers must be main,system,crash,events,radio or all".to_string())?;
         if buffers.contains(&buffer) {
-            return Err(ScopeError("duplicate buffer".into()));
+            return Err("duplicate buffer".to_string());
         }
         buffers.push(buffer);
     }
     if buffers.len() > 1 && buffers.contains(&LogBuffer::All) {
-        return Err(ScopeError("buffer all must be used alone".into()));
+        return Err("buffer all must be used alone".to_string());
     }
     LogBuffer::normalize(&mut buffers);
     Ok(buffers)

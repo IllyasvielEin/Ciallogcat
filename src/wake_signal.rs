@@ -1,106 +1,43 @@
 use std::{
-    sync::{Arc, Condvar, Mutex},
+    sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
 
-/// Cloneable, best-effort wake hint for backend or filter consumers.
-///
-/// Notifications may be coalesced or spurious; they are not event counts or
-/// completion acknowledgements. Drain available results when woken. Producers
-/// enqueue before notifying, and [`Self::coalesced`] preserves a trailing wake
-/// even when the producer becomes silent. A consumer that limits its drain must
-/// schedule continuation itself when it reaches that limit.
-///
-/// Callbacks may run concurrently on worker threads. They must be fast,
-/// non-blocking and non-panicking, and should wake the consumer rather than
-/// process results themselves.
-#[derive(Clone)]
-pub struct WakeSignal(Arc<dyn Fn() + Send + Sync>);
+/// A single queued notification coalesces bursts. A disconnected producer
+/// flushes its last wake so a reader never strands a trailing entry.
+#[derive(Clone, Default)]
+pub struct WakeSignal(Option<Arc<dyn Fn() + Send + Sync>>);
 
 impl WakeSignal {
-    pub fn new(callback: impl Fn() + Send + Sync + 'static) -> Self {
-        Self(Arc::new(callback))
+    pub fn new(f: impl Fn() + Send + Sync + 'static) -> Self {
+        Self(Some(Arc::new(f)))
     }
-
     pub fn notify(&self) {
-        (self.0)();
-    }
-
-    /// Merge notifications within `interval`, preserving the final wake.
-    ///
-    /// Uses one sleeping timer worker per returned signal, shared by its clones,
-    /// and one pending deadline, regardless of event volume. Later notifications
-    /// do not postpone that deadline. Delivery is subject to OS scheduling and
-    /// callback latency; `interval` is not a hard real-time bound. Dropping the
-    /// last clone flushes any pending wake before the worker exits.
-    pub fn coalesced(&self, interval: Duration) -> Self {
-        let state = Arc::new(TimerState::default());
-        let worker = Arc::clone(&state);
-        let target = self.clone();
-        std::thread::Builder::new()
-            .name("coalesced-wake".into())
-            .spawn(move || {
-                let mut pending = worker.pending.lock().unwrap();
-                loop {
-                    if let Some(deadline) = pending.deadline {
-                        let delay = deadline.saturating_duration_since(Instant::now());
-                        if !pending.closed && !delay.is_zero() {
-                            pending = worker.ready.wait_timeout(pending, delay).unwrap().0;
-                            continue;
-                        }
-                        pending.deadline = None;
-                        drop(pending);
-                        target.notify();
-                        pending = worker.pending.lock().unwrap();
-                    } else if pending.closed {
-                        break;
-                    } else {
-                        pending = worker.ready.wait(pending).unwrap();
-                    }
-                }
-            })
-            .expect("failed to start wake timer");
-        let timer = Timer { state, interval };
-        Self::new(move || timer.notify())
-    }
-}
-
-#[derive(Default)]
-struct Pending {
-    deadline: Option<Instant>,
-    closed: bool,
-}
-#[derive(Default)]
-struct TimerState {
-    pending: Mutex<Pending>,
-    ready: Condvar,
-}
-struct Timer {
-    state: Arc<TimerState>,
-    interval: Duration,
-}
-impl Timer {
-    fn notify(&self) {
-        let mut pending = self.state.pending.lock().unwrap();
-        if pending.deadline.is_none() {
-            pending.deadline = Some(Instant::now() + self.interval);
-            self.state.ready.notify_one();
+        if let Some(f) = &self.0 {
+            f();
         }
     }
-}
-impl Drop for Timer {
-    fn drop(&mut self) {
-        self.state.pending.lock().unwrap().closed = true;
-        self.state.ready.notify_one();
+    pub fn coalesced(&self, interval: Duration) -> Self {
+        let Some(f) = self.0.clone() else {
+            return Self::default();
+        };
+        let (tx, rx) = mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            while rx.recv().is_ok() {
+                let deadline = Instant::now() + interval;
+                while let Some(delay) = deadline.checked_duration_since(Instant::now()) {
+                    if rx.recv_timeout(delay).is_err() {
+                        break;
+                    }
+                }
+                f();
+            }
+        });
+        Self::new(move || {
+            let _ = tx.try_send(());
+        })
     }
 }
-
-impl Default for WakeSignal {
-    fn default() -> Self {
-        Self::new(|| {})
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

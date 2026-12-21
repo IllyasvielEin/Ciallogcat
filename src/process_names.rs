@@ -156,11 +156,7 @@ impl ProcessNames {
     /// Name a record that has no process yet. `ps_allowed` must be false for
     /// historical rows; lifecycle names follow stream order and always apply.
     pub fn attribute(&self, entry: &mut LogEntry, received_at: Instant, ps_allowed: bool) {
-        if entry.kind != LogEntryKind::Log
-            || entry.pid == 0
-            || entry.process.is_some()
-            || entry.proto.is_some()
-        {
+        if entry.kind != LogEntryKind::Log || entry.pid == 0 || entry.process.is_some() {
             return;
         }
         if let Some(name) = self.started.get(&entry.pid) {

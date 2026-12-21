@@ -16,12 +16,15 @@ name = "headless_core"
 path = "../../tests/headless_core.rs"
 
 [dependencies]
-base64 = "0.22"
 regex = "1"
-prost = "=0.14.4"
-serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["arbitrary_precision"] }
+tempfile = "3"
+jiff = "0.2"
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
 uuid = { version = "1", features = ["v4", "serde"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Pipes"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["event"] }

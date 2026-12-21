@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
-use crate::document::{CaptureStatus, Extensions};
+use crate::document::CaptureStatus;
 use crate::model::LogBuffer;
 
 const RECENT_OBSERVATIONS: usize = 64;
@@ -99,17 +99,7 @@ impl CaptureFacts {
         } else {
             "stream_stopped"
         };
-        let end = diagnostic
-            .char_indices()
-            .map(|(index, _)| index)
-            .take_while(|&index| index <= DIAGNOSTIC_BYTES)
-            .last()
-            .unwrap_or(0);
-        let end = if diagnostic.len() <= DIAGNOSTIC_BYTES {
-            diagnostic.len()
-        } else {
-            end
-        };
+        let end = diagnostic.floor_char_boundary(DIAGNOSTIC_BYTES);
         self.observe(
             kind,
             after_seq,
@@ -150,14 +140,8 @@ impl CaptureFacts {
         self.observe("local_view_cleared", after_seq, json!({"records":count}));
     }
 
-    pub fn retention_scope(&self) -> Extensions {
-        Extensions::from([
-            (
-                "retention_evicted_records".into(),
-                json!(self.retention_removed),
-            ),
-            ("view_cleared_records".into(), json!(self.cleared_records)),
-        ])
+    pub fn omitted(&self) -> u64 {
+        self.retention_removed + self.cleared_records
     }
 
     pub fn snapshot(&self, state: &str) -> CaptureStatus {
@@ -185,22 +169,12 @@ impl CaptureFacts {
             .into(),
             observed_unix_ms: unix_ms(),
             known_gaps: gaps,
-            extra: Extensions::from([
-                ("attempts".into(), json!(self.attempts)),
-                ("recent_observations".into(), json!(self.recent)),
-                (
-                    "omitted_observations".into(),
-                    json!(self.omitted_observations),
-                ),
-                ("observation_clock".into(), json!("host_wall_clock")),
-                (
-                    "after_seq_semantics".into(),
-                    json!("last_host_admitted_record_not_device_time_boundary"),
-                ),
-            ]),
+            attempts: self.attempts,
+            recent_observations: self.recent.iter().cloned().collect(),
+            omitted_observations: self.omitted_observations,
+            stop_reason: None,
         }
     }
-
     fn observe(&mut self, kind: &str, after_seq: u64, details: Value) {
         if self.recent.len() == RECENT_OBSERVATIONS {
             self.recent.pop_front();
@@ -230,17 +204,11 @@ mod tests {
         let snapshot = facts.snapshot("reconnecting");
         assert_eq!(snapshot.completeness, "partial");
         assert_eq!(snapshot.known_gaps[0]["count"], 100);
-        assert_eq!(
-            snapshot.extra["recent_observations"]
-                .as_array()
-                .unwrap()
-                .len(),
-            64
-        );
-        assert_eq!(snapshot.extra["omitted_observations"], 237);
+        assert_eq!(snapshot.recent_observations.len(), 64);
+        assert_eq!(snapshot.omitted_observations, 237);
         assert!(serde_json::to_vec(&snapshot).unwrap().len() < 64 * 2048);
-        assert_eq!(facts.retention_scope()["retention_evicted_records"], 40);
-        assert_eq!(facts.retention_scope()["view_cleared_records"], 60);
+        assert_eq!(facts.retention_removed, 40);
+        assert_eq!(facts.cleared_records, 60);
     }
 
     #[test]

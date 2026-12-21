@@ -16,13 +16,11 @@ pub mod document;
 pub mod file_io;
 pub mod filter;
 pub mod incident;
-#[doc(hidden)]
-pub mod json_input;
 pub mod log_store;
 pub mod model;
 pub mod process_names;
-pub mod protobuf;
 pub mod session;
 mod wake_signal;
+pub mod worker;
 
 pub use wake_signal::WakeSignal;

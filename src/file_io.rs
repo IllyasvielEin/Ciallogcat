@@ -1,64 +1,25 @@
 //! Publish complete snapshots without exposing partial files or overwriting a
 //! destination that appeared while a background save was running.
-use std::fs::{self, File, OpenOptions};
+use std::fs::File;
 use std::io::{self, BufWriter, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::session::SessionId;
-
-struct TemporaryFile(PathBuf);
-
-impl Drop for TemporaryFile {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
-
-/// Save as a new path. Existing files are never replaced. The sibling temporary
-/// file is flushed and synced before publication. Hard-link publication is
-/// atomic and does not clobber; filesystems without hard links fail safely.
-/// This does not promise power-loss durability of the parent directory entry.
+/// Publish atomically from the same filesystem, without replacing a competing save.
 pub fn write_new_file<T>(
     path: &Path,
     cancel: &AtomicBool,
-    write: impl FnOnce(&mut BufWriter<File>) -> io::Result<T>,
+    write: impl FnOnce(&mut BufWriter<&File>) -> io::Result<T>,
 ) -> io::Result<T> {
     check_cancel(cancel)?;
-    let name = path
-        .file_name()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "choose a file name"))?;
-    if path.try_exists()? {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "destination already exists; choose a new file name",
-        ));
-    }
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let mut temp_name = std::ffi::OsString::from(".");
-    temp_name.push(name);
-    temp_name.push(format!(".{}.tmp", SessionId::new()));
-    let temp_path = parent.join(temp_name);
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let file = options.open(&temp_path)?;
-    let temporary = TemporaryFile(temp_path);
-    let mut writer = BufWriter::new(file);
+    let temp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+    let mut writer = BufWriter::with_capacity(65536, temp.as_file());
     let result = write(&mut writer)?;
     writer.flush()?;
-    writer.get_ref().sync_all()?;
-    check_cancel(cancel)?;
-    // Drop the file handle before linking/removing for Windows compatibility.
     drop(writer);
-    fs::hard_link(&temporary.0, path)?;
+    temp.as_file().sync_all()?;
+    check_cancel(cancel)?;
+    temp.persist_noclobber(path)?;
     Ok(result)
 }
 
@@ -76,6 +37,8 @@ pub fn check_cancel(cancel: &AtomicBool) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::SessionId;
+    use std::{fs, path::PathBuf};
 
     struct TestDirectory(PathBuf);
     impl TestDirectory {

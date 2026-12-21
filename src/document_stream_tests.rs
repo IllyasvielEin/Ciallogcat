@@ -1,301 +1,166 @@
 use super::*;
 use crate::session::Session;
+use serde_json::json;
 use std::io::Cursor;
 
-#[test]
-fn streaming_encoder_rejected_or_uncommitted_rows_do_not_change_footer() {
-    let mut session = Session::new();
-    session.begin_attempt().unwrap();
-    session.stream_started().unwrap();
-    let header = DocumentHeader::live(session.id(), "serial".into(), vec![LogBuffer::Main]);
-    let mut encoder = StreamEncoder::new(header.clone()).unwrap();
-    let mut row = LogEntry::new("time", 1, 2, "Tag", Level::Info, "first");
-    row.provenance = session.next_record(None);
-    let first = encoder.record_bytes(&row).unwrap();
-    let initial_end = encoder.finish_bytes(CaptureStatus::default()).unwrap();
-    assert!(encoder.record_bytes(&row).is_err()); // duplicate seq
-    assert_eq!(
-        encoder.finish_bytes(CaptureStatus::default()).unwrap(),
-        initial_end
-    );
-    row.provenance = session.next_record(None);
-    row.message = "x".repeat(MAX_RECORD_BYTES as usize).into();
-    assert!(encoder.record_bytes(&row).is_err()); // encoded line exceeds cap
-    assert_eq!(
-        encoder.finish_bytes(CaptureStatus::default()).unwrap(),
-        initial_end
-    );
-    row.message = "not admitted".into();
-    let mut candidate = encoder.clone();
-    candidate.record_bytes(&row).unwrap();
-    assert_eq!(
-        encoder.finish_bytes(CaptureStatus::default()).unwrap(),
-        initial_end
-    );
-    assert_ne!(
-        candidate.finish_bytes(CaptureStatus::default()).unwrap(),
-        initial_end
-    );
-    let bytes = [encoder.header_bytes().unwrap(), first, initial_end].concat();
-    let doc = load(
-        Cursor::new(bytes),
-        16 * 1024 * 1024,
-        &AtomicBool::new(false),
-    )
-    .unwrap();
-    assert_eq!(doc.entries.len(), 1);
-    assert_eq!(doc.end.first_seq, Some(1));
-    assert_eq!(doc.end.last_seq, Some(1));
-}
+const BUDGET: usize = 16 * 1024 * 1024;
 
-#[test]
-fn streaming_encoder_preserves_identity_across_attempts_and_sequence_gaps() {
+fn sample() -> Document {
     let mut session = Session::new();
-    let header = DocumentHeader::live(session.id(), "serial".into(), vec![LogBuffer::Main]);
-    let mut encoder = StreamEncoder::new(header.clone()).unwrap();
-    let mut bytes = encoder.header_bytes().unwrap();
-    for attempt in 1..=3 {
+    let header = DocumentHeader::live(session.id(), "TEST-USB".into(), LogBuffer::defaults());
+    let mut entries = LogStore::default();
+    let mut summary = Summary::default();
+    for mut entry in [
+        LogEntry::marker("--------- beginning of main"),
+        LogEntry::new("10-11 10:20:30.123", 42, 43, "Tag", Level::Warn, "雪\0\n "),
+        LogEntry::unparsed("invalid \u{fffd}"),
+    ] {
         session.begin_attempt().unwrap();
         session.stream_started().unwrap();
-        // Dropped candidates consume identity but never claim a saved record.
-        session.next_record(None).unwrap();
-        let mut row = LogEntry::unparsed(format!("attempt {attempt}"));
-        row.provenance = session.next_record(Some(attempt));
-        bytes.extend(encoder.record_bytes(&row).unwrap());
+        session.next_record(None);
+        entry.provenance = session.next_record(Some(123));
+        summary.push(entry.provenance.unwrap().seq).unwrap();
+        entry.text_loss = Some(TextLoss {
+            truncated: entry.kind == LogEntryKind::Log,
+            invalid_utf8_replaced: entry.kind == LogEntryKind::Unparsed,
+        });
+        if entry.kind == LogEntryKind::Log {
+            entry.process = Some("com.shop".into());
+            entry.process_source = Some(ProcessSource::LogLifecycle);
+        }
+        entries.push(entry);
     }
-    bytes.extend(
-        encoder
-            .finish_bytes(CaptureStatus {
-                completeness: "partial".into(),
-                ..CaptureStatus::default()
-            })
-            .unwrap(),
-    );
-    let doc = load(
-        Cursor::new(bytes),
-        16 * 1024 * 1024,
-        &AtomicBool::new(false),
-    )
-    .unwrap();
-    for (index, row) in doc.entries.iter().enumerate() {
-        let identity = row.provenance.unwrap();
-        assert_eq!(identity.session_id, session.id());
-        assert_eq!(identity.seq, (index as u64 + 1) * 2);
-        assert_eq!(identity.attempt, index as u64 + 1);
-        assert_eq!(identity.segment, index as u64 + 1);
-    }
-    assert_eq!(doc.end.record_count, 3);
-    assert_eq!((doc.end.first_seq, doc.end.last_seq), (Some(2), Some(6)));
-}
-
-#[test]
-fn compact_stream_snapshot_and_generic_decoders_agree_for_mixed_rows_and_empty_files() {
-    let mut session = Session::new();
-    session.begin_attempt().unwrap();
-    session.stream_started().unwrap();
-    let header = DocumentHeader::live(session.id(), "serial".into(), vec![LogBuffer::Main]);
-    assert_eq!(header.schema_version, SCHEMA_VERSION);
-    let mut encoder = StreamEncoder::new(header.clone()).unwrap();
-    let mut bytes = encoder.header_bytes().unwrap();
-    let mut store = LogStore::default();
-    for mut row in [
-        crate::protobuf::DecodedEntry::decode_payload(b"\x18\x04\x42\x03hi\n".to_vec())
-            .unwrap()
-            .project(),
-        LogEntry::new("time", 7, 8, "Text", Level::Info, " text\0 "),
-        LogEntry::marker("--------- beginning of main"),
-        LogEntry::unparsed("unknown text"),
-        crate::protobuf::DecodedEntry::decode_payload(vec![])
-            .unwrap()
-            .project(),
-    ] {
-        session.next_record(None); // A gap does not become capture loss.
-        row.provenance = session.next_record(None);
-        let line = encoder.record_bytes(&row).unwrap();
-        assert_eq!(
-            serde_json::from_slice::<Value>(&line).unwrap()["schema_version"],
-            3
-        );
-        let (decoded, meta) = decode_record(&line, &header, 0).unwrap();
-        assert_eq!(decoded.kind, row.kind);
-        assert_eq!(decoded.message, row.message);
-        assert_eq!(meta.seq, row.provenance.unwrap().seq);
-        bytes.extend(line);
-        store.push(row);
-    }
-    let capture = CaptureStatus {
-        completeness: "partial".into(),
-        known_gaps: vec![serde_json::json!({"kind":"disconnect"})],
-        ..CaptureStatus::default()
-    };
-    let footer = encoder.finish_bytes(capture.clone()).unwrap();
-    assert_eq!(decode_end(&footer, &header).unwrap().schema_version, 3);
-    bytes.extend(footer);
-    let doc = load(
-        Cursor::new(&bytes),
-        16 * 1024 * 1024,
-        &AtomicBool::new(false),
-    )
-    .unwrap();
-    assert_eq!(doc.end.record_count, 5);
-    assert_eq!((doc.end.first_seq, doc.end.last_seq), (Some(2), Some(10)));
-    let snapshot = Document::from_snapshot(
-        header.clone(),
-        Arc::new(store),
-        ExportScope {
-            omitted_before: Some(0),
-            ..ExportScope::default()
+    let end = summary.finish(
+        &header,
+        CaptureStatus {
+            state: "paused".into(),
+            completeness: "partial".into(),
+            known_gaps: vec![json!({"kind":"disconnect"})],
+            ..Default::default()
         },
-        capture,
-    )
-    .unwrap();
-    let mut saved = Vec::new();
-    write_snapshot(&mut saved, &snapshot, &AtomicBool::new(false)).unwrap();
-    assert_eq!(saved, bytes); // Both writers use the same actual encoder.
-    let selected = doc
-        .select(&[0, 2, 4], serde_json::json!({"selection":[2,6,10]}))
-        .unwrap();
-    let mut saved = Vec::new();
-    write_snapshot(&mut saved, &selected, &AtomicBool::new(false)).unwrap();
-    let reopened = load(
-        Cursor::new(saved),
-        16 * 1024 * 1024,
+    );
+    Document {
+        header,
+        entries,
+        end,
+    }
+}
+fn save(doc: Document, indices: Option<&[usize]>) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let n = write_snapshot(
+        &mut bytes,
+        doc,
+        indices.map(|s| (s, json!({"selection":s}))),
         &AtomicBool::new(false),
     )
     .unwrap();
-    assert_eq!(reopened.end.scope.source_record_count, 5);
-    assert_eq!(reopened.end.capture.known_gaps, doc.end.capture.known_gaps);
-    assert_eq!(reopened.end.record_count, 3);
-    let empty = StreamEncoder::new(header).unwrap();
-    let bytes = [
-        empty.header_bytes().unwrap(),
-        empty.finish_bytes(CaptureStatus::default()).unwrap(),
-    ]
-    .concat();
-    assert_eq!(
-        load(
-            Cursor::new(bytes),
-            16 * 1024 * 1024,
-            &AtomicBool::new(false)
-        )
-        .unwrap()
-        .end
-        .record_count,
-        0
-    );
+    assert_eq!(bytes.iter().filter(|&&b| b == b'\n').count() as u64, n + 2);
+    bytes
 }
-
+fn open(bytes: &[u8]) -> io::Result<Document> {
+    load(Cursor::new(bytes), BUDGET, &AtomicBool::new(false))
+}
 #[test]
-fn old_or_mixed_schema_versions_are_rejected_in_every_layer() {
-    let doc = super::proto_tests::sample_for_stream_tests();
-    for old_version in [1, 2, 4] {
-        let mut header = doc.header.clone();
-        header.schema_version = old_version;
-        assert!(decode_header(&encode_line(&header).unwrap()).is_err());
-        assert!(StreamEncoder::new(header).is_err());
-        let mut row: Value = serde_json::from_slice(
-            &encode_record(&doc.header, &doc.entries[0], &doc.record_metadata[0]).unwrap(),
-        )
-        .unwrap();
-        row["schema_version"] = old_version.into();
-        let line = encode_line(&row).unwrap();
-        assert!(decode_record(&line, &doc.header, 0).is_err());
-        let bytes = [
-            encode_line(&doc.header).unwrap(),
-            line,
-            encode_line(&doc.end).unwrap(),
-        ]
-        .concat();
-        assert_eq!(
-            load(
-                Cursor::new(bytes),
-                16 * 1024 * 1024,
-                &AtomicBool::new(false)
-            )
-            .err()
-            .unwrap()
-            .line,
-            2
-        );
-        let mut end = doc.end.clone();
-        end.schema_version = old_version;
-        assert!(decode_end(&encode_line(&end).unwrap(), &doc.header).is_err());
-        let bytes = [
-            encode_line(&doc.header).unwrap(),
-            encode_record(&doc.header, &doc.entries[0], &doc.record_metadata[0]).unwrap(),
-            encode_line(&end).unwrap(),
-        ]
-        .concat();
-        assert_eq!(
-            load(
-                Cursor::new(bytes),
-                16 * 1024 * 1024,
-                &AtomicBool::new(false)
-            )
-            .err()
-            .unwrap()
-            .line,
-            3
-        );
+fn filtered_exports_compose_and_keep_original_identity_range_and_loss() {
+    let doc = sample();
+    let bytes = save(doc.clone(), None);
+    let all = open(&bytes[..bytes.len() - 1]).unwrap();
+    assert_eq!(all.end.scope.kind, "retained");
+    assert_eq!(
+        all.header.derived_from_artifact,
+        Some(doc.header.artifact_id)
+    );
+    for (i, (e, orig)) in all.entries.iter().zip(doc.entries.iter()).enumerate() {
+        assert_eq!(e.message, orig.message);
+        assert_eq!(e.process, orig.process);
+        assert_eq!(e.process_source, orig.process_source);
+        assert_eq!(e.kind, orig.kind);
+        assert_eq!(e.text_loss, orig.text_loss);
+        assert_eq!(e.provenance, orig.provenance);
+        let p = e.provenance.unwrap();
+        assert_eq!(p.seq, (i + 1) as u64 * 2);
+        assert_eq!(p.segment, p.attempt);
     }
-    let mut invalid = doc.header.clone();
-    invalid
-        .normalization
-        .insert("proto_projection".into(), "unknown".into());
-    assert!(StreamEncoder::new(invalid.clone()).is_err());
-    assert!(
-        decode_record(
-            &encode_record(&doc.header, &doc.entries[0], &doc.record_metadata[0]).unwrap(),
-            &invalid,
-            0
-        )
-        .is_err()
+    let first = open(&save(all, Some(&[0, 2]))).unwrap();
+    let second = open(&save(first, Some(&[1]))).unwrap();
+    assert_eq!(second.end.record_count, 1);
+    assert_eq!(second.end.first_seq, Some(6));
+    assert_eq!(second.end.scope.source_record_count, 3);
+    assert_eq!(
+        second.end.scope.filter.as_ref().unwrap()["and"][0]["selection"],
+        json!([0, 2])
     );
+    assert_eq!(second.end.capture.known_gaps, doc.end.capture.known_gaps);
+    assert!(open(&save(doc, Some(&[]))).unwrap().entries.is_empty());
 }
-
 #[test]
-fn compact_preserves_text_extensions_and_writer_revalidates_mutable_evidence() {
-    let cancel = AtomicBool::new(false);
-    let mut text = super::tests::sample();
-    text.record_metadata[0]
-        .extra
-        .insert("future".into(), true.into());
-    let compact = text.clone();
-    let mut bytes = Vec::new();
-    write_snapshot(&mut bytes, &compact, &cancel).unwrap();
-    let reopened = load(Cursor::new(bytes), 16 * 1024 * 1024, &cancel).unwrap();
-    assert_eq!(reopened.header.source.kind, "adb");
-    assert_eq!(reopened.header.session_id, text.header.session_id);
-    assert_eq!(reopened.entries[0].provenance, text.entries[0].provenance);
-    assert_eq!(reopened.entries[0].text_loss, text.entries[0].text_loss);
-    assert!(reopened.entries[0].proto.is_none());
-    assert_eq!(reopened.record_metadata[0].extra["future"], true);
-
-    let source = super::proto_tests::sample_for_stream_tests();
-    let compact = source;
-    let mut stream = StreamEncoder::new(compact.header.clone()).unwrap();
-    let initial_footer = stream.finish_bytes(CaptureStatus::default()).unwrap();
-    let mut forged = compact.entries[0].clone();
-    Arc::make_mut(forged.proto.as_mut().unwrap()).raw_payload = vec![];
-    assert!(stream.record_bytes(&forged).is_err());
+fn invalid_structure_and_fabricated_metadata_fail_the_entire_load() {
+    let bytes = save(sample(), None);
+    let rows: Vec<Value> = serde_json::Deserializer::from_slice(&bytes)
+        .into_iter()
+        .map(Result::unwrap)
+        .collect();
+    for (row, key, value) in [
+        (0, "schema_version", json!(1)),
+        (0, "session_id", json!(SessionId::new())),
+        (0, "type", json!("entry")),
+        (1, "pid", json!(0)),
+        (1, "event_kind", Value::Null),
+        (2, "level", json!("S")),
+        (2, "seq", json!(1)),
+        (2, "provenance", rows[3]["provenance"].clone()),
+        (2, "schema_version", json!(2)),
+        (2, "tag", Value::Null),
+        (3, "process", json!({"name":"unexpected"})),
+        (4, "record_count", json!(2)),
+        (4, "first_seq", json!(1)),
+        (4, "artifact_id", json!(SessionId::new())),
+        (4, "finalized", json!(false)),
+        (4, "scope", json!({})),
+    ] {
+        let mut corrupt = rows.clone();
+        corrupt[row][key] = value;
+        let bad = corrupt.iter().map(|v| format!("{v}\n")).collect::<String>();
+        assert!(open(bad.as_bytes()).is_err(), "{row} {key}");
+    }
+    for bad in [
+        vec![],
+        bytes[..bytes.len() / 2].to_vec(),
+        [bytes.clone(), bytes].concat(),
+    ] {
+        assert!(open(&bad).is_err());
+    }
+}
+#[test]
+fn cancellation_size_budget_and_short_writes_cannot_publish_success() {
+    let doc = sample();
+    let bytes = save(doc.clone(), None);
+    assert!(load(bytes.as_slice(), 1024, &AtomicBool::new(false)).is_err());
+    let stopped = AtomicBool::new(true);
+    assert!(load(bytes.as_slice(), BUDGET, &stopped).is_err());
+    assert!(write_snapshot(Vec::new(), doc.clone(), None, &stopped).is_err());
+    assert!(write_snapshot(&mut [0u8; 12][..], doc, None, &AtomicBool::new(false)).is_err());
+    let mut buf = vec![b' '; MAX_RECORD_BYTES as usize];
     assert_eq!(
-        stream.finish_bytes(CaptureStatus::default()).unwrap(),
-        initial_footer
+        read_line(&mut buf.as_slice(), &mut Vec::new()).unwrap(),
+        buf.len()
     );
-    forged = compact.entries[0].clone();
-    forged.message = "forged".into();
-    assert!(stream.record_bytes(&forged).is_err());
-    assert_eq!(
-        stream.finish_bytes(CaptureStatus::default()).unwrap(),
-        initial_footer
-    );
-    cancel.store(true, Ordering::Release);
-    assert_eq!(
-        compact
-            .select_cancellable(&[0], serde_json::json!({"query":"x"}), &cancel)
-            .err()
-            .unwrap()
-            .kind,
-        DocumentErrorKind::Cancelled
-    );
+    buf.push(b'\n');
+    assert!(read_line(&mut buf.as_slice(), &mut Vec::new()).is_err());
+    assert!(encode(&mut Vec::new(), &"x".repeat(buf.len())).is_err());
+}
+#[test]
+fn summary_commit_is_separate_from_row_encoding() {
+    let doc = sample();
+    let mut summary = Summary::default();
+    let row = &doc.entries[0];
+    summary
+        .push(encode_record(&mut Vec::new(), &doc.header, row).unwrap())
+        .unwrap();
+    let committed = summary;
+    assert!(summary.push(row.provenance.unwrap().seq).is_err());
+    let mut invalid = doc.entries[1].clone();
+    invalid.provenance.as_mut().unwrap().attempt = 0;
+    assert!(encode_record(&mut Vec::new(), &doc.header, &invalid).is_err());
+    assert_eq!(summary, committed);
 }

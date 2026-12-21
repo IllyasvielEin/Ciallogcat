@@ -4,11 +4,10 @@ use std::time::{Duration, Instant};
 
 use ciallogcat::WakeSignal;
 use ciallogcat::adb::{BackendEvent, parse_logcat_line, spawn_device_query};
-use ciallogcat::filter::{
-    FilterReceiver, FilterRequest, FilterSpec, compile_matcher, entry_matches, spawn_filter_worker,
-};
+use ciallogcat::filter::{FilterSpec, compile_matcher, entry_matches, scan};
 use ciallogcat::log_store::LogStore;
 use ciallogcat::model::{Level, LogEntry, LogEntryKind};
+use ciallogcat::worker::Worker;
 
 const WAIT: Duration = Duration::from_secs(5);
 
@@ -21,16 +20,6 @@ fn spec(package: &str, level: Level, query: &str, regex: bool, case: bool) -> Fi
         query: query.into(),
         regex,
         case_sensitive: case,
-    }
-}
-
-fn request(generation: u64, entries: Arc<LogStore>, spec: FilterSpec) -> FilterRequest {
-    FilterRequest {
-        generation,
-        log_epoch: 42,
-        snapshot_base: 17,
-        entries,
-        spec,
     }
 }
 
@@ -199,7 +188,7 @@ fn public_filter_matches_expected_corpus_with_noop_wake() {
     store.drain_front(1);
     store.set_process(0, Arc::from("unrelated.app"));
     assert_eq!(entries.len(), 6, "filter snapshot stays immutable");
-    let (sender, receiver) = spawn_filter_worker(WakeSignal::default());
+    let worker = Worker::new(WakeSignal::default(), scan);
     let cases = [
         (spec("", Level::Verbose, ".*", false, false), vec![0]),
         (
@@ -248,76 +237,46 @@ fn public_filter_matches_expected_corpus_with_noop_wake() {
             .map(|(index, _)| index)
             .collect();
         assert_eq!(synchronous, expected, "case {generation}");
-        sender.send(request(generation as u64, Arc::clone(&entries), spec));
+        worker.replace(Some((entries.as_ref().clone(), spec, 17)));
         let deadline = Instant::now() + WAIT;
         let result = loop {
-            if let Some(result) = receiver.take_filter() {
+            if let Some(result) = worker.take() {
                 break result;
             }
             assert!(Instant::now() < deadline, "filter completion missing");
             std::thread::yield_now();
         };
-        assert_eq!(result.generation, generation as u64);
+        let result = result.unwrap();
+        assert_eq!((result.base, result.scanned), (17, 6));
         assert_eq!(
-            (result.log_epoch, result.snapshot_base, result.processed_len),
-            (42, 17, 6)
+            result.matches,
+            expected.iter().map(|i| i + 17).collect::<Vec<_>>()
         );
-        assert_eq!(result.matches, expected);
-        assert!(result.error.is_none());
     }
 }
 
 #[test]
-fn callback_can_take_published_filter_and_highlight_results() {
-    let slot: Arc<Mutex<Option<FilterReceiver>>> = Arc::new(Mutex::new(None));
-    let callback_slot = Arc::clone(&slot);
-    let (completed_tx, completed_rx) = mpsc::channel();
-    let wake = WakeSignal::new(move || {
-        // Taking results here also verifies the internal result lock is released
-        // before invoking user code. The slot is installed before any request.
-        let slot = callback_slot.lock().unwrap();
-        let receiver = slot.as_ref().unwrap();
-        completed_tx
-            .send((receiver.take_filter(), receiver.take_highlight()))
-            .unwrap();
-    });
-    let (sender, receiver) = spawn_filter_worker(wake.clone());
-    *slot.lock().unwrap() = Some(receiver);
-    let invalid = spec("", Level::Verbose, "[", true, false);
-    assert!(compile_matcher(&invalid).is_err());
-    sender.send(request(1, Arc::new(LogStore::default()), invalid));
-    let (filter, highlight) = completed_rx.recv_timeout(WAIT).unwrap();
-    assert!(highlight.is_none());
-    let filter = filter.expect("result must be published before wake");
-    assert_eq!(filter.generation, 1);
-    assert!(
-        filter
-            .error
-            .as_deref()
-            .is_some_and(|error| error.starts_with("Invalid regex:"))
-    );
-    assert!(filter.matches.is_empty());
-
-    let mut entries = LogStore::default();
-    entries.push(LogEntry::marker("needle"));
-    sender.send(request(
-        2,
-        Arc::new(entries),
-        spec("", Level::Verbose, "needle", false, false),
-    ));
-    let (filter, _) = completed_rx.recv_timeout(WAIT).unwrap();
-    let filter = filter.expect("worker must recover after invalid regex");
-    assert_eq!(filter.generation, 2);
-    assert_eq!(filter.matches, [0]);
-    assert!(filter.error.is_none());
-
-    let key = ("café".to_owned(), false, false);
-    sender.send_highlight(key.clone());
-    let (filter, highlight) = completed_rx.recv_timeout(WAIT).unwrap();
-    assert!(filter.is_none());
-    let highlight = highlight.expect("highlight must be published before wake");
-    assert_eq!(highlight.key, key);
-    assert!(highlight.matcher.unwrap().is_match("CAFÉ"));
+fn filter_wakes_after_publication_and_recovers_after_bad_regex() {
+    let (tx, rx) = mpsc::channel();
+    let worker = Worker::new(WakeSignal::new(move || tx.send(()).unwrap()), scan);
+    let mut store = LogStore::default();
+    store.push(LogEntry::marker("needle"));
+    for (query, valid) in [("[", false), ("needle", true)] {
+        worker.replace(Some((
+            store.clone(),
+            spec("", Level::Verbose, query, true, false),
+            0,
+        )));
+        rx.recv_timeout(WAIT).unwrap();
+        let result = worker.take().unwrap();
+        if valid {
+            let r = result.unwrap();
+            assert_eq!(r.matches, [0]);
+            assert!(r.matcher.unwrap().is_match("NEEDLE"));
+        } else {
+            assert!(result.err().unwrap().starts_with("Invalid regex:"));
+        }
+    }
 }
 
 #[test]
