@@ -35,7 +35,7 @@ def page(sequences=(), cursor="baseline", more=False, upper=None, state="running
             "has_more": more, "artifact_finalized": state == "completed",
             "validation": {"scope": "tail_suffix", "start": status()["visible_end"],
                            "skipped_records": 0, "footer_seen": state == "completed"},
-            "records": [{"seq": seq, "record_ref": f"ref-{seq}",
+            "records": [{"seq": seq, "level": "E", "tag": "Test",
                          "message": f"failure-{seq}"}
                         for seq in sequences],
             "scan": {"records": len(sequences), "bytes": len(sequences) * 100,
@@ -137,6 +137,28 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(len(output.getvalue().splitlines()), 1)
         return code, json.loads(output.getvalue())
 
+    def test_auto_session_uses_the_initial_mark_for_both_evidence_queries(self):
+        self.args.session_dir = None
+        self.start.update(session_dir=str(self.session), mark="baseline")
+        self.pages = [page((1, 2), "resume", state="completed")]
+        self.pages[0]["warnings"] = [{"code": "package_unresolved", "records": 1}]
+        code, report = self.run_workflow()
+        self.assertEqual(code, 0)
+        self.assertNotIn("--session-dir", self.calls[0][1])
+        self.assertEqual(report["session_dir"], str(self.session))
+        self.assertEqual(report["boundaries"]["before_action"]["pages_read"], 0)
+        self.assertEqual([verb for verb, _, _ in self.calls], ["start", "status", "stop", "query", "crashes"])
+        for _, argv, _ in self.calls[-2:]:
+            self.assertEqual(argv[argv.index("--cursor") + 1], "baseline")
+        self.assertEqual(report["evidence"]["warnings"], [{"code": "package_unresolved", "records": 1}])
+
+    def test_racing_directory_creation_never_stops_someone_elses_session(self):
+        self.start_error = capture.WorkflowError("session_exists", "reserved")
+        code, report = self.run_workflow()
+        self.assertEqual(code, 1)
+        self.assertEqual(report["errors"][0]["code"], "session_exists")
+        self.assertEqual([verb for verb, _, _ in self.calls], ["start"])
+
     def test_success_header_only_baseline_and_published_boundaries(self):
         code, report = self.run_workflow()
         self.assertEqual(code, 0)
@@ -157,7 +179,7 @@ class WorkflowTests(unittest.TestCase):
     def test_crash_groups_after_the_mark_are_reported_and_errors_are_isolated(self):
         self.action_code = 1
         self.crash_groups = [{"kind": "java_crash", "signature": "E @ a.B.c(B.kt:1)",
-                              "first_ref": "ref-2", "occurrences": 1}]
+                              "first_seq": 2, "occurrences": 1}]
         code, report = self.run_workflow()
         self.assertEqual(code, 1)
         self.assertEqual(report["crashes"]["groups"][0]["signature"], "E @ a.B.c(B.kt:1)")
@@ -326,7 +348,7 @@ class WorkflowTests(unittest.TestCase):
         code, report = self.run_workflow()
         self.assertEqual(code, 1)
         self.assertEqual(report["evidence"]["stop_reason"], "deadline")
-        self.assertEqual(report["evidence"]["records"][0]["record_ref"], "ref-1")
+        self.assertEqual(report["evidence"]["records"][0]["seq"], 1)
 
     def test_retained_records_have_a_total_utf8_byte_budget(self):
         self.args.evidence_bytes = 8192

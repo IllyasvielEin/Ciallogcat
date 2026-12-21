@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run one external test command with bounded native log evidence (Python 3.10+).
 
-Executor output goes to stderr; stdout is one JSON result. Device operations and
+Executor output goes to stderr. Stdout is one JSON result. Device operations and
 cleanup belong to the supplied executor.
 """
 import argparse
@@ -154,6 +154,16 @@ def establish_baseline(args, session, status, deadline):
             if (status.get("record_schema_version") != 3 or not status.get("session_id")
                     or not status.get("artifact_id")):
                 raise WorkflowError("invalid_response", "expected native capture identities")
+            mark = status.get("mark")
+            if mark is not None:
+                end = status.get("visible_end")
+                if (not isinstance(mark, str) or not mark or not isinstance(end, dict)
+                        or any(type(end.get(key)) is not int or end[key] < 0 for key in ("offset", "seq"))):
+                    raise WorkflowError("invalid_response", "expected a published mark and its boundary")
+                return {**observation(status), "next_cursor": mark, "pages_read": 0,
+                        "start_at": "mark", "scan": {"records": 0, "bytes": 0}}
+            # A reconnect can replace the initial readiness observation. Take
+            # a fresh mark at the currently published end without paging history.
             try:
                 page = query_page(args, session, None, deadline, start_at="end")
             except WorkflowError as error:
@@ -191,7 +201,7 @@ def collect_evidence(args, session, baseline, evidence):
                      "records": [], "pages_read": 0, "scanned_records": 0,
                      "scanned_bytes": 0, "file_bytes_read": 0, "evicted_records": 0,
                      "complete_to_observed_watermark": False, "stop_reason": "page_limit",
-                     "next_cursor": cursor})
+                     "next_cursor": cursor, "warnings": []})
     for _ in range(args.max_pages):
         if time.monotonic() >= deadline:
             evidence["stop_reason"] = "deadline"
@@ -207,6 +217,9 @@ def collect_evidence(args, session, baseline, evidence):
         for target, source in (("scanned_records", "records"), ("scanned_bytes", "bytes"),
                                ("file_bytes_read", "file_bytes_read")):
             evidence[target] += page["scan"][source]
+        for warning in page.get("warnings", []):
+            if warning not in evidence["warnings"]:
+                evidence["warnings"].append(warning)
         evidence["records"].extend(page["records"])
         # Keep a recent, bounded selection, even when the final page is empty.
         while (len(evidence["records"]) > args.evidence_records
@@ -233,14 +246,14 @@ def collect_crashes(args, session, baseline, report):
                     timeout=args.command_timeout)
     if value.get("schema_version") != 3 or not isinstance(value.get("groups"), list):
         raise WorkflowError("invalid_response", "expected a crashes response")
-    # Groups are navigation hints; first_ref leads to get/context evidence.
+    # Use first_seq with get or context against this session.
     report["crashes"] = {key: value.get(key) for key in (
-        "groups", "groups_total", "groups_truncated", "incidents", "complete", "has_more")}
+        "groups", "groups_truncated", "incidents", "complete", "has_more", "warnings", "next_cursor")}
 
 
 def run(args):
-    session = Path(args.session_dir).absolute()
-    if session.exists():
+    session = Path(args.session_dir).absolute() if args.session_dir else None
+    if session is not None and session.exists():
         raise ValueError("session directory must not exist")
     executor = args.executor[1:] if args.executor[:1] == ["--"] else args.executor
     if not executor:
@@ -265,7 +278,7 @@ def run(args):
     if len(args.query.encode("utf-8")) > 4096:
         raise ValueError("query must not exceed 4096 UTF-8 bytes")
 
-    report = {"schema_version": 3, "session_dir": str(session), "action": None,
+    report = {"schema_version": 3, "session_dir": str(session) if session else None, "action": None,
               "readiness": None, "boundaries": {"before_action": None, "after_action": None,
               "after_stop": None}, "failure_tail": {"requested_secs": args.failure_tail_secs,
               "waited_secs": 0, "reason": "not_needed"}, "capture": None, "evidence": {},
@@ -279,14 +292,22 @@ def run(args):
     baseline = None
     start_attempted = False
     try:
-        flags = ["start", "--serial", args.serial, "--session-dir", str(session),
+        flags = ["start", "--serial", args.serial,
                  "--duration-secs", str(args.duration_secs),
                  "--max-bytes", str(args.max_bytes), "--max-entries", str(args.max_entries)]
+        if session:
+            flags += ["--session-dir", str(session)]
         if args.adb:
             flags += ["--adb", args.adb]
         ready_deadline = time.monotonic() + args.ready_timeout
         start_attempted = True
         status = command(args.cli, *flags, timeout=remaining(ready_deadline, args.command_timeout))
+        if session is None:
+            returned = status.get("session_dir")
+            if not isinstance(returned, str) or not Path(returned).is_absolute():
+                raise WorkflowError("invalid_response", "start did not return an absolute session_dir")
+            session = Path(returned)
+            report["session_dir"] = returned
         report["readiness"] = observation(status)
         stage = "baseline"
         baseline = establish_baseline(args, session, status, ready_deadline)
@@ -316,9 +337,11 @@ def run(args):
         elif action["interrupted"]:
             report["failure_tail"]["reason"] = "interrupted"
     except (WorkflowError, OSError, subprocess.TimeoutExpired, KeyboardInterrupt) as error:
+        if stage == "start" and getattr(error, "code", "") == "session_exists":
+            start_attempted = False
         problem(stage, error)
     finally:
-        if start_attempted and session.is_dir():
+        if start_attempted and session and session.is_dir():
             # One interrupt may kill the stop client before it writes the marker.
             # Retry this idempotent operation once, with the same finite bound.
             for attempt in range(2):
@@ -366,7 +389,7 @@ def parser():
     result.add_argument("--cli", default="ciallogcat-cli")
     result.add_argument("--adb")
     result.add_argument("--serial", required=True)
-    result.add_argument("--session-dir", required=True)
+    result.add_argument("--session-dir", help="new directory, defaults to a private temporary directory")
     result.add_argument("--duration-secs", type=int, default=150)
     result.add_argument("--max-entries", type=int, default=100000)
     result.add_argument("--max-bytes", type=int, default=67108864)
