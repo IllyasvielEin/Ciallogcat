@@ -581,8 +581,15 @@ fn threadtime(line: &str) -> Option<LogEntry> {
     let time = line[..line.len() - rest.len()].trim_end();
     let pid = word(&mut rest)?.parse().ok()?;
     let tid = word(&mut rest)?.parse().ok()?;
-    let level = Level::from_letter(word(&mut rest)?.parse().ok()?)?;
-    let (tag, msg) = rest.split_once(':')?;
+    let (priority, rest) = rest.split_once(char::is_whitespace)?;
+    let level = Level::from_letter(priority.parse().ok()?)?;
+    // Preserve threadtime's nonempty tag match. A leading colon can be part
+    // of a tag; a lone separator after padding denotes a blank tag.
+    let trimmed = rest.trim_start();
+    let (tag, msg) = match trimmed.strip_prefix(':').and_then(|s| s.find(':')) {
+        Some(i) => (&trimmed[..=i], &trimmed[i + 2..]),
+        None => rest.split_once(':')?,
+    };
     (!tag.is_empty()).then(|| {
         LogEntry::new(
             time,
@@ -743,6 +750,21 @@ mod tests {
             let row = LogEntry::new("", 42, 42, "App", Level::Info, "old row");
             let (log, _) = QueuedLogEntry::from(row).attributed(&mut names, &scope);
             assert_eq!(log.process.as_deref(), expected);
+        }
+    }
+
+    #[test]
+    fn padded_blank_tag_is_still_a_structured_record() {
+        for (input, tag, message) in [
+            (": retry", "", "retry"),
+            (": Lib: error: retry", ": Lib", "error: retry"),
+        ] {
+            let line = format!("12-17 23:48:33.308  1795  1795 E         {input}");
+            let entry = parse_logcat_line(&line).unwrap();
+            assert_eq!(entry.pid, 1795);
+            assert_eq!(entry.level, Level::Error);
+            assert_eq!(entry.tag.as_ref(), tag);
+            assert_eq!(entry.message.as_ref(), message);
         }
     }
 
