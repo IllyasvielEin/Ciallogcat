@@ -1,17 +1,16 @@
 # External test executor + Ciallogcat
 
 `agent_capture.py` runs one command supplied after `--`, surrounds it with a
-finite native capture, and prints one JSON report. Python 3.10+ and a
-`ciallogcat-cli` build with `query --start-at end` are required. Device actions remain in the
-external command.
+finite native capture, and prints one JSON report. Use Python 3.10+ and
+`ciallogcat-cli` with background sessions. The external command owns all
+device actions.
 
-Before running the command, the wrapper creates a tail cursor at the current
-published boundary in one bounded request. Startup history does not consume the
-later evidence page budget. Evidence follows that cursor with explicit page,
-scan, response and time limits. These are host publication observations; delayed
-device logs may cross them. Skipped history remains unverified, even if the
-suffix reaches a valid footer (`validation.footer_seen=true` while
-`artifact_finalized=false`).
+The wrapper saves the private `session_dir` and initial `mark` from `start`.
+You may supply a new directory explicitly. If the start reply lacks a mark,
+the wrapper requests a tail cursor at the current published boundary.
+Queries and crash groups after the action use that boundary. Device messages
+may arrive late. Check the page limits, warnings, shutdown and footer before
+drawing conclusions about missing events.
 
 From the repository root, run the deterministic tests without a device or build:
 
@@ -25,11 +24,10 @@ short. `mktemp` gives each invocation a private parent directory; `session` must
 not already exist. The deliberately failing executor makes the wrapper exit 1.
 
 ```sh
-cargo build --locked --release --no-default-features --bin ciallogcat-cli
+cargo build --locked --release -p ciallogcat-cli
 case_dir="$(mktemp -d)"
 cp tests/fixtures/fake_adb.py "$case_dir/mock-adb"
 chmod +x "$case_dir/mock-adb"
-CIALLOGCAT_CONFIG_DIR="$case_dir/config" \
 CIALLOGCAT_FAKE_SCENARIO=continuous \
 python3 examples/agent_capture.py \
   --cli ./target/release/ciallogcat-cli --adb "$case_dir/mock-adb" \

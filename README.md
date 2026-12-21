@@ -99,7 +99,7 @@ A few useful details:
 - **Pause capture** stops capture but keeps logs; **Start capture** resumes without backfilling the paused interval. **Disconnect** also deselects the device. Same-device reconnects preserve retained logs; switching devices asks before clearing them.
 - Device-discovery errors retain the last successful device list and your selection. An offline or missing-device snapshot does not stop a stream that is still running; Pause remains available.
 - An exited stream retries at 1, 2 and 4 seconds, up to three times; Pause or Close cancels retries. Restart waits for the old child and both output pipes to finish. A stop acknowledgement taking over five seconds blocks a new start and reports an error.
-- Buffers default to `main + system + crash`. Changes take effect after **Apply** (under **Capture setup**). Starts and restarts use `-T 1`, so they do not backfill history and may leave gaps.
+- Buffers default to `main + system + crash`. Changes take effect after **Apply** (under **Capture setup**). Choose a record count or device timestamp for follow mode or take a one-time snapshot.
 - Package filtering includes subprocesses such as `com.example.app:sync` and the app zygote `com.example.app_zygote`. Process names are hints, not verified identities: recent `ps` samples for live rows (failed or expired samples are discarded and never fill historical rows), plus ActivityManager/AndroidRuntime lifecycle lines in the same stream (`Start proc` until `has died`), which also name short-lived processes that crash between samples. Rows that neither source names can be hidden by that filter; clear the package restriction to inspect their logs. Structural markers and unparsed text can match message-only filters with the default Verbose threshold. Package, tag or stricter level filters exclude these rows because they lack log metadata; they are not counted as unknown processes.
 - Invalid regex shows an error until corrected. **Clear** removes local records after confirmation, never the device's Logcat buffers.
 
@@ -112,29 +112,32 @@ See the [UI guide](docs/ui-review.md) for more on keyboard navigation, selection
 
 ## Headless CLI
 
-`ciallogcat-cli` is useful for terminal workflows, scripts, and local agents. After installing it or adding `target/release` to `PATH`, find your device and replace `DEVICE_SERIAL` below with its serial:
+Run `ciallogcat-cli devices` and replace `DEVICE_SERIAL` with an authorized
+serial. The desktop app can open the recording. Offline queries work without ADB.
 
 ```sh
-ciallogcat-cli devices
-
-# Foreground capture to a new file
-ciallogcat-cli capture --serial DEVICE_SERIAL --output capture.jsonl --duration-secs 30
-
-# A finite local background session, using a new directory
-ciallogcat-cli start --serial DEVICE_SERIAL --session-dir ./capture-session --duration-secs 300
-ciallogcat-cli status --session-dir ./capture-session
-ciallogcat-cli query --session-dir ./capture-session --limit 100 --query "timeout"
-ciallogcat-cli stop --session-dir ./capture-session
+ciallogcat-cli capture --serial DEVICE_SERIAL --dump --output run.jsonl
+ciallogcat-cli query --file run.jsonl --min-level E --fields seq,level,tag,message
+ciallogcat-cli crashes --file run.jsonl --all --index
+ciallogcat-cli context --file run.jsonl --seq 42 --before 8 --after 20
+ciallogcat-cli get --file run.jsonl --seq 42
 ```
 
-- Control responses are JSON. Capture uses **native JSONL** with text transport by default, including a header, typed records and footer, not raw Logcat bytes. `capture --output -` streams this document to stdout and sends its summary to stderr. V1 capture is no longer supported.
-- Both time and output-size bounds remain active: defaults are **600 seconds** and **1 GiB**. Use `--duration-secs` and `--max-bytes` to change them. Sessions end on a limit, stop request, successful dump, or terminal error; unexpected stream exits have bounded retries. This is not an indefinite daemon.
-- `start` reporting `adb_process_started` means the worker and ADB process started. It does **not** prove device readiness or that logs will arrive. Inspect `status` and query the output.
-- `query --query` matches a case-sensitive literal substring of the message by default; regex, metadata and time filters are also available. For another preview page, pass `next_cursor` as `--cursor` with the same source, mode and filters. Use `--all --format text` for full readable snapshot output.
-- Agent loop: take a mark with `query --start-at end` before an action (reusable with any filters), wait for the first match with `--wait-ms`, group Java/native crashes and ANRs with `crashes`, and read same-process context with `context --same-pid`. `--package` covers `pkg:*` subprocesses and `pkg_zygote`; CLI captures name processes from ps samples and lifecycle lines. See the [agent loop](docs/cli.md#agent-loop); `ciallogcat-cli skill` prints the official agent skill.
-- Output files and session directories must be new. Keep captures private and review them before sharing; device logs can contain sensitive information.
+Replace `42` with a returned `seq` or a group's `first_seq`. A default page
+contains up to 100 previews. Follow `next_cursor` with the same filters or use
+`--all --format text` for full messages. Offline reads leave the directory
+untouched unless you pass `--index` or run `index --file run.jsonl`.
 
-The [CLI guide](docs/cli.md) covers options, paging limits, exit codes, shutdown, and packaging. Existing scripts should follow the [query migration notes](docs/cli.md#migrating-query-callers). Run `ciallogcat-cli --help` for a quick reference.
+For a live test, run `start --serial DEVICE_SERIAL` and save the returned
+`session_dir` and `mark`. After the action, run
+`query --session-dir DIR --cursor MARK --wait-ms 1500 --query timeout`.
+The private session maintains its own index. Run `stop --session-dir DIR`
+in cleanup and check for capture gaps and write failures. Defaults are 600
+seconds, 1 GiB and 10 million entries, whichever comes first. Review logs
+and indexes for sensitive data before sharing them.
+
+Run `ciallogcat-cli skill` for the agent guide. See the [CLI reference](docs/cli.md),
+[agent query guide](docs/agent-query.md) and [Python example](examples/README.md).
 
 ## Configuration
 
@@ -143,14 +146,9 @@ Desktop settings, saved filters, and keyword history are stored locally:
 - Linux: `$XDG_CONFIG_HOME/ciallogcat/config.json`, or `~/.config/ciallogcat/config.json` when unset
 - Windows: `%APPDATA%\Ciallogcat\config.json`
 
-Set `CIALLOGCAT_CONFIG_DIR` to change the desktop configuration directory. Both frontends support `CIALLOGCAT_ADB` for the ADB executable; the CLI also accepts `--adb PATH`. Otherwise, ADB discovery checks SDK environment variables, `PATH`, and common SDK locations. CLI sessions use the directory specified by `--session-dir`.
-
-The old misspelled `Ciallocat` / `ciallocat` configuration directory is no longer
-imported automatically; its files are left untouched. The query signing key is
-`query.key` in the current configuration directory. Old query tokens must be
-recreated by querying again.
-
-Agent integrations use `capture/start` with `query/get/context`, preserving identities in files the GUI can open. Text transport is the default; `--transport proto` explicitly selects protobuf. Both use the same native document format. The protobuf transport remains experimental; see the [CLI guide](docs/cli.md).
+Set `CIALLOGCAT_CONFIG_DIR` to change the desktop configuration directory.
+Both frontends honor `CIALLOGCAT_ADB`. The CLI also accepts `--adb PATH`.
+Queries work without desktop settings. Start pagination again after an upgrade.
 
 ## Documentation
 

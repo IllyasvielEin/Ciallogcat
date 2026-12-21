@@ -99,7 +99,7 @@ cargo build --locked --release -p ciallogcat-cli
 - “**暂停采集**”停止采集并保留日志；“**开始采集**”恢复采集，不回补暂停期间的内容。“**断开**”还会取消设备选择。同一设备重连会保留日志；切换设备前会确认清空。
 - 设备发现失败时保留上次成功列表与当前选择。快照中的离线或设备缺失不会单独停止仍在运行的日志流，“暂停”仍可使用。
 - 实际日志流退出后按 1、2、4 秒最多重连三次；暂停或关闭会取消重连。重新采集须等待旧进程与输出排空确认，超过 5 秒未确认则报错并阻止新启动。
-- 缓冲区默认 `main + system + crash`，修改后点击“**应用**”生效。启动与重启使用 `-T 1`，不会回补历史，期间可能有缺口。
+- 缓冲区默认 `main + system + crash`，修改后点击“**应用**”生效。可选从最近 N 条或指定设备时间开始跟随，也可只读取一次历史快照。
 - 包名筛选包含 `com.example.app:sync` 等子进程与 app zygote `com.example.app_zygote`。进程名均为推测，并非已核实的身份：实时日志使用近期 `ps` 快照（查询失败或过期后不再使用，不回填历史行），另外根据同一日志流中 ActivityManager/AndroidRuntime 的生命周期记录（`Start proc` 至 `has died`）推断，可覆盖在两次采样之间启动即崩溃的短命进程。两种来源都未识别的行可能被该筛选隐藏，清除包名限制即可检查它们的日志。结构分隔行与未解析文本可在默认 Verbose 阈值下匹配消息条件；包名、Tag 或更严格的级别条件会排除这些没有日志元字段的记录，不将其计为未知进程。
 - 正则无效时显示错误，修正后恢复结果。**清空视图** 确认后仅清除本地记录，不清除设备上的 Logcat 缓冲区。
 
@@ -112,29 +112,29 @@ cargo build --locked --release -p ciallogcat-cli
 
 ## 无界面 CLI
 
-`ciallogcat-cli` 适用于终端、脚本和本地 Agent。安装后或将 `target/release` 加入 `PATH` 后，先查找设备，再将下文的 `DEVICE_SERIAL` 替换为实际序列号：
+用 `ciallogcat-cli devices` 找到已授权设备，将示例里的 `DEVICE_SERIAL` 换成相应序列号。
+离线查询无需 ADB，桌面端也能直接打开录制文件。
 
 ```sh
-ciallogcat-cli devices
-
-# 在前台采集到新文件
-ciallogcat-cli capture --serial DEVICE_SERIAL --output capture.jsonl --duration-secs 30
-
-# 使用新目录启动有截止条件的本地后台会话
-ciallogcat-cli start --serial DEVICE_SERIAL --session-dir ./capture-session --duration-secs 300
-ciallogcat-cli status --session-dir ./capture-session
-ciallogcat-cli query --session-dir ./capture-session --limit 100 --query "timeout"
-ciallogcat-cli stop --session-dir ./capture-session
+ciallogcat-cli capture --serial DEVICE_SERIAL --dump --output run.jsonl
+ciallogcat-cli query --file run.jsonl --min-level E --fields seq,level,tag,message
+ciallogcat-cli crashes --file run.jsonl --all --index
+ciallogcat-cli context --file run.jsonl --seq 42 --before 8 --after 20
+ciallogcat-cli get --file run.jsonl --seq 42
 ```
 
-- 控制命令返回 JSON，采集使用统一的**原生 JSONL**，默认文本传输，包括文档头、分类记录与 footer，并非原始 Logcat 字节。`capture --output -` 将整份文档写入 stdout，采集摘要写入 stderr；不再支持 v1 采集。
-- 时长与输出大小限制始终同时生效，默认分别为 **600 秒**与 **1 GiB**。使用 `--duration-secs` 和 `--max-bytes` 调整。达到限制、收到停止请求、dump 成功完成或遇到终止错误时结束；意外流退出会有限重试，不会无限驻留。
-- `start` 返回 `adb_process_started` 仅表示 worker 与 ADB 进程已启动，**不代表设备已就绪或一定会产生日志**。请检查 `status` 并查询输出。
-- `query --query` 默认对消息进行区分大小写的字面子串匹配，也支持正则、元数据和时间筛选。预览翻页时将 `next_cursor` 传给 `--cursor`，保持来源、模式和筛选不变；`--all --format text` 可输出快照内的完整可读记录。
-- Agent 循环：动作前用 `query --start-at end` 取得标记（可换任意筛选条件复用），动作后用 `--wait-ms` 等待首个匹配，`crashes` 按签名汇总 Java/native 崩溃与 ANR，`context --same-pid` 查看同进程上下文。`--package` 包含 `包名:*` 子进程与 `包名_zygote`；CLI 采集通过 ps 采样和生命周期日志标注进程名。完整步骤见 [Agent 循环](docs/cli.md#agent-loop)；`ciallogcat-cli skill` 输出官方 Agent skill。
-- 输出文件与会话目录必须是新路径。设备日志可能含敏感信息，请存放在私人目录，并在分享前检查内容。
+请用结果里的 `seq` 或事故分组的 `first_seq` 替换 `42`。`query` 默认返回最多 100 条预览。
+按原条件传回 `next_cursor` 翻页。`--all --format text` 输出完整可读日志。
+离线默认只读，重复检索时可用 `index --file run.jsonl` 建库并在后续查询加 `--index`。
 
-选项、分页限制、退出码、停止行为和打包说明见 [CLI 指南](docs/cli.md)；已有脚本请先查看 [query 迁移说明](docs/cli.md#migrating-query-callers)。快速参考可运行 `ciallogcat-cli --help`。
+实时调试用 `start --serial DEVICE_SERIAL` 创建私有会话。保存返回的绝对路径
+`session_dir` 和动作前的 `mark`，操作后运行
+`query --session-dir DIR --cursor MARK --wait-ms 1500 --query timeout`。
+会话自动维护索引。完成后运行 `stop --session-dir DIR`，检查采集间断和写入状态。
+默认最多采集 600 秒、1 GiB 或 1,000 万条。日志和索引可能含敏感信息，分享前请检查。
+
+运行 `ciallogcat-cli skill` 查看 Agent 指南。另见 [CLI 参考](docs/cli.md)、
+[Agent 查询](docs/agent-query.md) 和 [Python 示例](examples/README.md)。
 
 ## 配置
 
@@ -143,11 +143,9 @@ ciallogcat-cli stop --session-dir ./capture-session
 - Linux：`$XDG_CONFIG_HOME/ciallogcat/config.json`，未设置时为 `~/.config/ciallogcat/config.json`
 - Windows：`%APPDATA%\Ciallogcat\config.json`
 
-使用 `CIALLOGCAT_CONFIG_DIR` 更改桌面配置目录。两个前端均支持用 `CIALLOGCAT_ADB` 指定 ADB 可执行文件，CLI 还支持 `--adb PATH`。否则会从 SDK 环境变量、`PATH` 和常见 SDK 目录查找 ADB。CLI 会话使用 `--session-dir` 指定的目录。
-
-不再自动导入旧拼写 `Ciallocat` / `ciallocat` 配置目录，其文件保持不动。当前配置目录中的查询签名密钥为 `query.key`；旧查询 token 必须通过重新查询取得。
-
-Agent 集成可使用 `capture/start` 和 `query/get/context`，沿用 GUI 可打开的记录身份。默认文本传输，`--transport proto` 显式选择 protobuf，两者使用同一种原生文档格式；protobuf 传输仍属实验功能；详见 [CLI](docs/cli.md)。
+用 `CIALLOGCAT_CONFIG_DIR` 指定桌面配置目录。两个前端都支持用
+`CIALLOGCAT_ADB` 指定 ADB，CLI 还接受 `--adb PATH`。
+查询只需要读取日志或会话，不依赖桌面配置。版本切换后请重新取得游标。
 
 ## 文档
 

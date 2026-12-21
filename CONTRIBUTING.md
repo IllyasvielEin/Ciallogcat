@@ -25,8 +25,6 @@ Linux 上还应运行 fake ADB 协议自测与 CLI 打包契约测试（Python 3
 python3 -B tests/fixtures/test_fake_adb.py
 python3 -B -m unittest discover -s examples -p 'test_*.py'
 python3 -B -m unittest discover -s tools -p test_transport_benchmark.py
-cargo fmt --manifest-path tools/proto-codegen/Cargo.toml --check
-cargo run --locked --manifest-path tools/proto-codegen/Cargo.toml -- --check
 python3 -B -m unittest discover -s .github/scripts -p test_package_cli.py
 python3 -B -m unittest discover -s .github/scripts -p 'test_release_*.py'
 ```
