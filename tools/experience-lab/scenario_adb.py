@@ -151,17 +151,10 @@ def parse_command(args: list[str]) -> tuple[str, str | None]:
     for words, command in forms:
         if rest == words:
             return command, serial
-    command, tail = "", []
-    if rest[:5] == ["logcat", "-v", "threadtime", "-T", "1"]:
-        command, tail = "text", rest[5:]
-    elif len(rest) == 4 and rest[:3] == ["shell", "-T", "-n"]:
-        prefix, suffix = "exec logcat --proto -v threadtime -T 1 ", " '*:V'"
-        if rest[3].startswith(prefix) and rest[3].endswith(suffix):
-            command, tail = "proto", rest[3][len(prefix):-len(suffix)].split(" ")
-    if command and tail and len(tail) % 2 == 0 and all(
-        tail[i] == "-b" and tail[i + 1] in BUFFERS for i in range(0, len(tail), 2)
-    ):
-        return command, serial
+    tail = rest[5:]
+    if (rest[:5] == ["logcat", "-v", "threadtime", "-T", "1"] and tail and len(tail) % 2 == 0
+            and all(tail[i] == "-b" and tail[i + 1] in BUFFERS for i in range(0, len(tail), 2))):
+        return "text", serial
     raise ValueError("unsupported argv")
 
 
@@ -218,27 +211,6 @@ def baseline(index: int) -> tuple[int, str, str, str]:
     return process, level, tag, f"{message} tick={index:06d}"
 
 
-def varint(value: int) -> bytes:
-    result = bytearray()
-    while value > 127:
-        result.append((value & 127) | 128)
-        value >>= 7
-    result.append(value)
-    return bytes(result)
-
-
-def proto_bytes(pid: int, name: str, level: str, tag: str, message: str, stamp: int) -> bytes:
-    priority = {"V": 2, "D": 3, "I": 4, "W": 5, "E": 6, "F": 8}[level]
-    uid = 1000 if name == "system_server" else (10042 if name.startswith("com.example.shop") else 10043)
-    numbers = ((1, stamp // 1_000_000_000), (2, stamp % 1_000_000_000),
-               (3, priority), (4, uid),
-               (5, pid), (6, pid + 10))
-    payload = b"".join(varint(field << 3) + varint(value) for field, value in numbers)
-    for field, value in ((7, tag.encode() + b"\0"), (8, message.encode()), (9, name.encode())):
-        payload += varint((field << 3) | 2) + varint(len(value)) + value
-    return len(payload).to_bytes(8, "little") + payload
-
-
 def write_all(data: bytes) -> None:
     pending = memoryview(data)
     while pending:
@@ -248,14 +220,13 @@ def write_all(data: bytes) -> None:
         pending = pending[count:]
 
 
-def stream(command: str) -> int:
+def stream() -> int:
     state = read_state()
     last_event = state["revision"]
     queue: list[tuple[int, str, str, str]] = []
     index = 0
-    trace("stream_started", transport=command, phase=state["phase"], generation=state["generation"])
-    if command == "text":
-        write_all(b"--------- beginning of main\n")
+    trace("stream_started", transport="text", phase=state["phase"], generation=state["generation"])
+    write_all(b"--------- beginning of main\n")
     while True:
         state = read_state()
         if not state["online"] or state["stopped"]:
@@ -271,14 +242,9 @@ def stream(command: str) -> int:
         if not state["quiet"]:
             row = queue.pop(0) if queue else baseline(index)
             process, level, tag, message = row
-            pid, name = processes(state["generation"])[process]
-            stamp = time.time_ns()
-            if command == "proto":
-                data = proto_bytes(pid, name, level, tag, message, stamp)
-            else:
-                timestamp = dt.datetime.fromtimestamp(stamp / 1e9).strftime("%m-%d %H:%M:%S.%f")[:-3]
-                data = f"{timestamp} {pid:5d} {pid + 10:5d} {level} {tag}: {message}\n".encode()
-            write_all(data)
+            pid, _ = processes(state["generation"])[process]
+            timestamp = dt.datetime.now().strftime("%m-%d %H:%M:%S.%f")[:-3]
+            write_all(f"{timestamp} {pid:5d} {pid + 10:5d} {level} {tag}: {message}\n".encode())
             index += 1
         time.sleep(INTERVAL)
 
@@ -330,7 +296,7 @@ def main() -> int:
         for pid, name in processes(state["generation"]):
             print(f"u0_a42 {pid} 1 123456 12345 0 0 S {name}")
     else:
-        return stream(command)
+        return stream()
     return 0
 
 

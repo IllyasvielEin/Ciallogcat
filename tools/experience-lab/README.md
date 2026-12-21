@@ -46,11 +46,9 @@ about one second for checkout/crash sequences to complete before interrupting.
 All output is synthetic and contains no personal data. A stream has a hard
 10-minute watchdog and supports normal process termination.
 
-Accepted argv are deliberately strict: `devices -l`, `-s SERIAL features`,
-`-s SERIAL shell pm list packages -3`, both product `ps -A` forms, product text
-logcat argv, and product `shell -T -n` explicit protobuf command. Unknown argv
-exit 2, unavailable devices exit 1. Text and protobuf share scenario records;
-protobuf frames use independent stdlib encoding with 8-byte little-endian sizes.
+The fixture accepts device discovery, features, third-party package listing,
+both supported process queries and the default threadtime follow stream.
+Unknown arguments exit 2 and unavailable devices exit 1.
 
 `state.json` is atomically replaced. Control calls serialize with a bounded
 directory lock. If a control process is forcibly killed while holding the lock,
