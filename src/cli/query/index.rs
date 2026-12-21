@@ -303,9 +303,16 @@ pub(super) fn plan(src: &mut Source, f: &Filter, crash: bool, from: u64) -> Opti
         let mut file = File::open(path)?;
         let head = read(&mut file, 0, HEAD as usize)?;
         let len = file.metadata()?.len();
+        // The live writer flushes rows and index before status advances. The
+        // index must describe the actual file, but a reader can have an older
+        // published fence. Candidate ordinals below never cross that fence.
+        let indexed_bytes = long(&head[16..]);
+        let published_prefix = src.session && !src.finalized;
         if &head[..8] != MAGIC
             || long(&head[8..]) != source::identity(src.reader.get_ref())?
-            || long(&head[16..]) != src.bytes
+            || indexed_bytes != src.reader.get_ref().metadata()?.len()
+            || indexed_bytes < src.bytes
+            || (!published_prefix && indexed_bytes != src.bytes)
             || long(&head[24..]) != stamp(src.reader.get_ref())?
             || long(&head[32..]) != len
             || int(&head[40..]) != crc(&head[..40])
@@ -426,7 +433,7 @@ pub(super) fn plan(src: &mut Source, f: &Filter, crash: bool, from: u64) -> Opti
                 }
             }
         }
-        if base != src.count {
+        if base < src.count || (!published_prefix && base != src.count) {
             return Err(bad());
         }
         Ok(plan)

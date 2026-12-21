@@ -329,3 +329,40 @@ fn unsupported_record_keys_are_rejected_in_both_views() {
         );
     }
 }
+
+#[test]
+fn a_newer_live_index_can_answer_only_the_published_prefix() {
+    let s = Sandbox::new();
+    let rows: Vec<_> = (1..=256)
+        .map(|seq| row(seq, "continuous", Some(seq)))
+        .collect();
+    let first = s.publish(&rows[..64], false);
+    let latest = s.publish(&rows, true);
+    let file = s.path("logs.jsonl");
+    s.ok(&["index", "--file", file.to_str().unwrap()]);
+    fs::rename(s.path("logs.jsonl.idx"), s.path("capture.idx")).unwrap();
+    // The writer flushed the next batch before the owner published status.
+    s.status(&first);
+    let query = |opts: &[&str]| {
+        s.ok(&[&["query", "--session-dir", s.dir(), "--tag=App"][..], opts].concat())
+    };
+    let prefix = query(&[]);
+    assert_eq!(seqs(&prefix), (1..=64).collect::<Vec<_>>());
+    assert_eq!(prefix["scan"]["indexed"], true);
+    let page = query(&["--limit=2"]);
+    s.status(&latest);
+    let resume = query(&["--cursor", cursor(&page)]);
+    assert_eq!(seqs(&resume), (3..=64).collect::<Vec<_>>());
+    assert_eq!(resume["scan"]["indexed"], true);
+    assert_eq!(query(&[])["snapshot"]["seq"], 256);
+    // An append without a corresponding index update is still a mismatch.
+    fs::OpenOptions::new()
+        .append(true)
+        .open(file)
+        .unwrap()
+        .write_all(b"pending")
+        .unwrap();
+    let fallback = query(&["--limit=3"]);
+    assert_eq!(seqs(&fallback), [1, 2, 3]);
+    assert_eq!(fallback["scan"]["indexed"], false);
+}
