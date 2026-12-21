@@ -3,13 +3,15 @@ use std::{collections::VecDeque, ops::Index, sync::Arc};
 use crate::model::LogEntry;
 
 const CHUNK_SIZE: usize = 1024;
-const CHUNK_BYTES: usize = CHUNK_SIZE * std::mem::size_of::<LogEntry>() + 64;
+// Reserve room for the worst case of one incident position per entry.
+const CHUNK_BYTES: usize =
+    CHUNK_SIZE * (std::mem::size_of::<LogEntry>() + 2) + std::mem::size_of::<Chunk>();
 
 struct Chunk {
     entries: VecDeque<LogEntry>,
     payload_bytes: usize,
     unresolved: usize,
-    incidents: usize,
+    incidents: VecDeque<u16>,
 }
 
 #[cfg(test)]
@@ -27,7 +29,7 @@ impl Clone for Chunk {
             entries,
             payload_bytes: self.payload_bytes,
             unresolved: self.unresolved,
-            incidents: self.incidents,
+            incidents: self.incidents.clone(),
         }
     }
 }
@@ -41,7 +43,6 @@ pub struct LogStore {
     len: usize,
     bytes: usize,
     unresolved: usize,
-    incidents: usize,
 }
 
 impl LogStore {
@@ -60,37 +61,23 @@ impl LogStore {
     }
 
     pub fn incident_count(&self) -> usize {
-        self.incidents
+        self.chunks.iter().map(|c| c.incidents.len()).sum()
     }
 
-    /// Searches only chunks containing a known signature, then wraps once.
-    /// It includes retained rows hidden by the current UI filter.
+    /// Chunk-relative positions stay stable across prefix eviction. Wrap once,
+    /// including retained rows hidden by the current UI filter.
     pub fn next_incident(&self, after: Option<usize>) -> Option<usize> {
-        if self.incidents == 0 {
-            return None;
+        let mut positions = self.chunks.iter().enumerate().flat_map(|(i, chunk)| {
+            chunk
+                .incidents
+                .iter()
+                .map(move |&pos| i * CHUNK_SIZE + usize::from(pos) - self.offset)
+        });
+        let first = positions.next()?;
+        match after {
+            Some(i) if first <= i => positions.find(|&pos| pos > i).or(Some(first)),
+            _ => Some(first),
         }
-        let start = after.map_or(0, |index| index.saturating_add(1).min(self.len));
-        let find = |range: std::ops::Range<usize>| {
-            let mut base = 0;
-            for chunk in &self.chunks {
-                let end = base + chunk.entries.len();
-                if base >= range.end {
-                    break;
-                }
-                if chunk.incidents > 0 && end > range.start {
-                    let from = range.start.saturating_sub(base);
-                    let to = range.end.min(end) - base;
-                    for (index, entry) in chunk.entries.iter().enumerate().take(to).skip(from) {
-                        if crate::incident::classify(entry).is_some() {
-                            return Some(base + index);
-                        }
-                    }
-                }
-                base = end;
-            }
-            None
-        };
-        find(start..self.len).or_else(|| find(0..start))
     }
 
     fn needs_chunk(&self) -> bool {
@@ -111,20 +98,22 @@ impl LogStore {
                 entries: VecDeque::with_capacity(CHUNK_SIZE),
                 payload_bytes: 0,
                 unresolved: 0,
-                incidents: 0,
+                incidents: VecDeque::new(),
             }));
             self.bytes += CHUNK_BYTES;
         }
         let payload = entry.payload_bytes();
         let unresolved = usize::from(entry.is_unresolved_process());
-        let incident = usize::from(crate::incident::classify(&entry).is_some());
         self.bytes += payload;
         self.unresolved += unresolved;
-        self.incidents += incident;
         let chunk = Arc::make_mut(self.chunks.back_mut().unwrap());
         chunk.payload_bytes += payload;
         chunk.unresolved += unresolved;
-        chunk.incidents += incident;
+        if crate::incident::classify(&entry).is_some() {
+            chunk
+                .incidents
+                .push_back(((self.offset + self.len) % CHUNK_SIZE) as u16);
+        }
         chunk.entries.push_back(entry);
         self.len += 1;
     }
@@ -138,7 +127,6 @@ impl LogStore {
         let removed = chunk.entries.len();
         self.bytes -= CHUNK_BYTES + chunk.payload_bytes;
         self.unresolved -= chunk.unresolved;
-        self.incidents -= chunk.incidents;
         self.len -= removed;
         self.offset = 0;
         // In particular, never make_mut a chunk that is about to be discarded.
@@ -157,15 +145,16 @@ impl LogStore {
                 let entry = chunk.entries.pop_front().unwrap();
                 let payload = entry.payload_bytes();
                 let unresolved = usize::from(entry.is_unresolved_process());
-                let incident = usize::from(crate::incident::classify(&entry).is_some());
                 chunk.payload_bytes -= payload;
                 chunk.unresolved -= unresolved;
-                chunk.incidents -= incident;
                 self.bytes -= payload;
                 self.unresolved -= unresolved;
-                self.incidents -= incident;
             }
             self.offset += count;
+            let old = chunk
+                .incidents
+                .partition_point(|&i| usize::from(i) < self.offset);
+            chunk.incidents.drain(..old);
             self.len -= count;
             break;
         }
@@ -201,11 +190,12 @@ impl Index<usize> for LogStore {
         assert!(index < self.len);
         let absolute = self.offset + index;
         let chunk = absolute / CHUNK_SIZE;
-        &self.chunks[chunk].entries[if chunk == 0 {
+        let slot = if chunk == 0 {
             index
         } else {
             absolute % CHUNK_SIZE
-        }]
+        };
+        &self.chunks[chunk].entries[slot]
     }
 }
 
@@ -246,6 +236,42 @@ mod tests {
         assert_eq!(store.next_incident(None), None);
         assert_eq!(snapshot.incident_count(), 3);
         assert_eq!(snapshot.next_incident(Some(1050)), Some(2300));
+    }
+
+    #[test]
+    fn incident_index_matches_the_retained_stream_with_repeated_wrap_and_trim() {
+        let mut store = LogStore::default();
+        for cycle in 0..40 {
+            for i in 0..509 {
+                let mut e = LogEntry::marker("ordinary");
+                if (i + cycle) % 31 == 0 || cycle == 7 {
+                    e = LogEntry::new(
+                        "",
+                        1,
+                        1,
+                        "ActivityManager",
+                        crate::model::Level::Error,
+                        "ANR in com.app",
+                    );
+                }
+                store.push(e);
+            }
+            let old = store.clone();
+            store.drain_front(417);
+            for snapshot in [&old, &store] {
+                let indices: Vec<_> = snapshot
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, row)| crate::incident::classify(row).map(|_| i))
+                    .collect();
+                assert_eq!(snapshot.incident_count(), indices.len());
+                assert_eq!(snapshot.next_incident(None), indices.first().copied());
+                for i in [0, 511, 1024, snapshot.len(), usize::MAX] {
+                    let expected = indices.iter().find(|&&n| n > i).or_else(|| indices.first());
+                    assert_eq!(snapshot.next_incident(Some(i)), expected.copied());
+                }
+            }
+        }
     }
 
     #[test]
