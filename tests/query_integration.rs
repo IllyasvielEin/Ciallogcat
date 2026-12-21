@@ -420,3 +420,128 @@ fn a_newer_live_index_can_answer_only_the_published_prefix() {
     assert_eq!(seqs(&fallback), [1, 2, 3]);
     assert_eq!(fallback["scan"]["indexed"], false);
 }
+
+#[test]
+fn indexed_crashes_with_time_window_still_report_time_unavailable() {
+    let s = Sandbox::new();
+    let plain = row(1, "plain", Some(1));
+    let mut missing_obs = row(2, "missing observed", Some(2));
+    missing_obs["provenance"]
+        .as_object_mut()
+        .unwrap()
+        .remove("observed_unix_ms");
+    let mut crash_row = row(3, "FATAL EXCEPTION: main", Some(3));
+    crash_row["tag"] = json!("AndroidRuntime");
+    crash_row["level"] = json!("E");
+    let file = s.file(&[plain, missing_obs, crash_row]);
+    s.ok(&["index", "--file", &file]);
+    for args in [
+        &[
+            "crashes",
+            "--file",
+            &file,
+            "--all",
+            "--since",
+            "1h",
+            "--time-basis",
+            "device",
+        ][..],
+        &[
+            "crashes",
+            "--file",
+            &file,
+            "--all",
+            "--index",
+            "--since",
+            "1h",
+            "--time-basis",
+            "device",
+        ][..],
+        &[
+            "crashes",
+            "--file",
+            &file,
+            "--all",
+            "--since",
+            "1h",
+            "--time-basis",
+            "received",
+        ][..],
+        &[
+            "crashes",
+            "--file",
+            &file,
+            "--all",
+            "--index",
+            "--since",
+            "1h",
+            "--time-basis",
+            "received",
+        ][..],
+    ] {
+        assert_eq!(s.fail(args), "time_unavailable");
+    }
+}
+
+#[test]
+fn indexed_paginated_package_query_counts_unresolved_per_page() {
+    let s = Sandbox::new();
+    let named = |seq, msg| {
+        let mut e = ciallogcat::model::LogEntry::new(
+            "10-28 00:00:00.000",
+            42,
+            43,
+            "AppTag",
+            ciallogcat::model::Level::Info,
+            msg,
+        );
+        e.process = Some("com.ex".into());
+        entry_row(seq, e, Some(seq))
+    };
+    let (r1, r2, r3, r4) = (
+        row(1, "boot", Some(1)),
+        named(2, "hit one"),
+        named(3, "hit two"),
+        row(4, "tail unknown", Some(4)),
+    );
+    let file = s.file(&[r1, r2, r3, r4]);
+    s.ok(&["index", "--file", &file]);
+    let collect = |extra: &[&str]| {
+        let mut counts = Vec::new();
+        let mut cur: Option<String> = None;
+        loop {
+            let mut args = vec![
+                "query",
+                "--file",
+                &file,
+                "--package",
+                "com.ex",
+                "--limit",
+                "1",
+            ];
+            args.extend_from_slice(extra);
+            if let Some(c) = &cur {
+                args.push("--cursor");
+                args.push(c);
+            }
+            let page = s.ok(&args);
+            let n = page["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|w| w["code"] == "package_unresolved")
+                .and_then(|w| w["records"].as_u64())
+                .unwrap_or(0);
+            counts.push(n);
+            if !page["has_more"].as_bool().unwrap() {
+                break;
+            }
+            cur = Some(cursor(&page).to_owned());
+        }
+        counts
+    };
+    let scan_counts = collect(&[]);
+    let idx_counts = collect(&["--index"]);
+    assert_eq!(scan_counts, vec![1, 0, 1]);
+    assert_eq!(idx_counts, scan_counts);
+}

@@ -330,9 +330,8 @@ pub(super) fn run(cmd: &str, mut a: Args) -> Result<()> {
         let plan = indexed
             .then(|| index::plan(&mut src, &f, crash, cursor.seen))
             .flatten();
-        if let Some(p) = &plan {
+        if plan.is_some() {
             used_index = true;
-            unresolved += p.unresolved;
         }
         let mut hits = plan.iter().flat_map(|p| &p.hits);
         src.seek(cursor.at.offset)?;
@@ -416,6 +415,9 @@ pub(super) fn run(cmd: &str, mut a: Args) -> Result<()> {
                 stop = "limit";
                 break;
             }
+        }
+        if let Some(p) = &plan {
+            unresolved += p.unresolved.partition_point(|&i| i < cursor.seen) as u64;
         }
         reads += src.reads;
         if cursor.at.offset == src.end.offset

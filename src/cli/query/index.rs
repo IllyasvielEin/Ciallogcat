@@ -232,7 +232,7 @@ pub(super) fn build(src: &mut Source) -> Result<PathBuf> {
 #[derive(Default)]
 pub(super) struct Plan {
     pub hits: Vec<(u64, u64, u64)>, // ordinal, byte offset, sequence
-    pub unresolved: u64,
+    pub unresolved: Vec<u64>,
 }
 
 fn literal(f: &Filter) -> Vec<usize> {
@@ -293,7 +293,7 @@ pub(super) fn plan(src: &mut Source, f: &Filter, crash: bool, from: u64) -> Opti
         ' '
     };
     let time = f.timed() && f.basis == "received";
-    if prefix == ' ' && bits.is_empty() && !time {
+    if (crash && f.timed()) || (prefix == ' ' && bits.is_empty() && !time) {
         return None;
     }
     let accepts = |key: &str| match prefix {
@@ -371,7 +371,9 @@ pub(super) fn plan(src: &mut Source, f: &Filter, crash: bool, from: u64) -> Opti
                     let i = int(n) as usize;
                     if unresolved {
                         let idx = begin + i as u64;
-                        plan.unresolved += u64::from(idx >= from && idx < src.count);
+                        if idx >= from && idx < src.count {
+                            plan.unresolved.push(idx);
+                        }
                     } else {
                         *candidates.get_mut(i).ok_or_else(bad)? = true;
                     }
