@@ -383,7 +383,7 @@ fn run(config: Config, status: &mut Status, sink: Box<dyn Write + Send>) -> Resu
                     status.discarded_entries += 1;
                     continue;
                 }
-                let (mut e, ms) = queued.attributed(&mut names, !config.scope.is_dump());
+                let (mut e, ms) = queued.attributed(&mut names, &config.scope);
                 e.provenance = session.next_record(ms);
                 let seq = match document::encode_record(&mut line, &header, &e) {
                     Ok(seq) => seq,

@@ -82,16 +82,13 @@ impl ProcessNames {
         if entry.kind != LogEntryKind::Log {
             return;
         }
-        let first = entry.message.lines().next().unwrap_or_default().trim();
         match entry.tag.as_ref() {
             "ActivityManager" => {
+                let first = entry.message.lines().next().unwrap_or_default().trim();
                 if let Some((pid, name)) = parse_start(first) {
                     self.learn(pid, name);
                 } else if let Some((pid, name)) = parse_death(first)
-                    && self
-                        .started
-                        .get(&pid)
-                        .is_some_and(|known| known.as_ref() == name)
+                    && self.started.get(&pid).map(AsRef::as_ref) == Some(name)
                 {
                     self.started.remove(&pid);
                 }
@@ -121,39 +118,21 @@ impl ProcessNames {
     /// sample that names a PID differently reveals a missed death line.
     pub fn update_ps(
         &mut self,
-        sample: Option<HashMap<u32, String>>,
+        sample: Option<HashMap<u32, Arc<str>>>,
         observed_from: Instant,
         observed_until: Instant,
     ) {
-        self.ps.clear();
-        self.ps_window = None;
-        let Some(sample) = sample.filter(|_| observed_until >= observed_from) else {
-            return;
-        };
-        for (pid, name) in sample {
-            if !valid_name(&name) {
-                continue;
-            }
-            if self
-                .started
-                .get(&pid)
-                .is_some_and(|known| known.as_ref() != name)
-            {
-                self.started.remove(&pid);
-            }
-            self.ps.insert(pid, Arc::from(name));
-        }
-        self.ps_window = Some((observed_from, observed_until));
+        self.ps = sample
+            .filter(|_| observed_from <= observed_until)
+            .unwrap_or_default();
+        self.ps.retain(|&pid, name| pid > 0 && valid_name(name));
+        self.started
+            .retain(|pid, name| self.ps.get(pid).is_none_or(|now| now == name));
+        self.ps_window = (!self.ps.is_empty()).then_some((observed_from, observed_until));
     }
 
     pub fn sample(&self) -> &HashMap<u32, Arc<str>> {
         &self.ps
-    }
-    /// Drop the ps sample (failed, expired or invalidated) and keep lifecycle
-    /// names, which do not depend on sampling.
-    pub fn discard_ps(&mut self) {
-        self.ps.clear();
-        self.ps_window = None;
     }
 
     /// Name a record that has no process yet. `ps_allowed` must be false for
@@ -168,9 +147,7 @@ impl ProcessNames {
         } else if ps_allowed
             && let Some((from, until)) = self.ps_window
             && received_at >= until
-            && received_at
-                .checked_duration_since(from)
-                .is_some_and(|age| age <= PS_HINT_TTL)
+            && received_at.duration_since(from) <= PS_HINT_TTL
             && let Some(name) = self.ps.get(&entry.pid)
         {
             entry.process = Some(Arc::clone(name));
@@ -257,8 +234,8 @@ mod tests {
         let until = from + Duration::from_millis(50);
         names.update_ps(
             Some(HashMap::from([
-                (10, "com.reused".to_string()),
-                (20, "com.example.app".to_string()),
+                (10, "com.reused".into()),
+                (20, "com.example.app".into()),
             ])),
             from,
             until,

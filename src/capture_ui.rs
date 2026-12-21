@@ -353,7 +353,7 @@ impl Live {
             }
             LogcatEvent::Stderr(message) => s.diagnostic = Some(message),
             LogcatEvent::Entry(row) => {
-                let (mut e, ms) = row.attributed(&mut s.names, s.scope == CaptureScope::default());
+                let (mut e, ms) = row.attributed(&mut s.names, &s.scope);
                 if let Some(b) = &mut s.budget
                     && !b.admit(view.entries.next_push_memory_bytes(&e), now)
                 {

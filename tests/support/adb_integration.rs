@@ -295,11 +295,11 @@ fn queries(adb: &Path, scenario: &str) {
     } else {
         let processes = result.unwrap();
         assert_eq!(
-            processes.get(&1234).map(String::as_str),
+            processes.get(&1234).map(AsRef::as_ref),
             Some("com.example.alpha")
         );
         assert_eq!(
-            processes.get(&2222).map(String::as_str),
+            processes.get(&2222).map(AsRef::as_ref),
             Some("com.example.zeta")
         );
     }

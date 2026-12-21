@@ -12,9 +12,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::WakeSignal;
-
 use crate::capture_scope::CaptureScope;
 use crate::model::{Level, LogBuffer, LogEntry, TextLoss};
+use crate::process_names::ProcessNames;
+
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct DeviceInfo {
     pub serial: String,
@@ -53,7 +54,7 @@ pub enum BackendEvent {
         session_id: u64,
         observed_from: Instant,
         observed_until: Instant,
-        result: Result<HashMap<u32, String>, String>,
+        result: Result<HashMap<u32, Arc<str>>, String>,
     },
     Logcat {
         session_id: u64,
@@ -122,11 +123,15 @@ impl QueuedLogEntry {
     /// observations that were available by that host receipt time.
     pub fn attributed(
         mut self,
-        names: &mut crate::process_names::ProcessNames,
-        live: bool,
+        names: &mut ProcessNames,
+        scope: &CaptureScope,
     ) -> (LogEntry, Option<u64>) {
         names.observe(&self.entry);
-        names.attribute(&mut self.entry, self.received_at, live);
+        names.attribute(
+            &mut self.entry,
+            self.received_at,
+            scope == &CaptureScope::default(),
+        );
         (self.entry, self.received_unix_ms)
     }
     pub fn into_inner(self) -> LogEntry {
@@ -549,26 +554,23 @@ fn parse_packages(output: &str) -> Vec<String> {
     packages
 }
 
-fn parse_processes(output: &str) -> HashMap<u32, String> {
+fn parse_processes(output: &str) -> HashMap<u32, Arc<str>> {
     let mut lines = output.lines().filter(|line| !line.trim().is_empty());
-    let Some(header) = lines.next() else {
+    let columns = lines.next().unwrap_or_default().split_whitespace();
+    let Some(pid) = columns.clone().position(|s| s == "PID") else {
         return HashMap::new();
     };
-    let columns: Vec<_> = header.split_whitespace().collect();
-    let Some(pid_index) = columns.iter().position(|column| *column == "PID") else {
-        return HashMap::new();
-    };
-    let name_index = columns
-        .iter()
-        .position(|column| matches!(*column, "NAME" | "CMDLINE" | "ARGS"))
-        .unwrap_or(columns.len().saturating_sub(1));
-
+    let name = columns
+        .clone()
+        .position(|s| matches!(s, "NAME" | "CMDLINE" | "ARGS"))
+        .unwrap_or_else(|| columns.count() - 1);
     lines
         .filter_map(|line| {
-            let values: Vec<_> = line.split_whitespace().collect();
-            let pid = values.get(pid_index)?.parse().ok()?;
-            let name = *values.get(name_index)?;
-            Some((pid, name.to_owned()))
+            let mut fields = line.split_whitespace();
+            Some((
+                fields.clone().nth(pid)?.parse().ok()?,
+                fields.nth(name)?.into(),
+            ))
         })
         .collect()
 }
@@ -747,7 +749,7 @@ mod tests {
     fn process_table_supports_compact_and_android_ps_headers() {
         let compact = parse_processes("PID NAME\n123 com.example.app\n");
         assert_eq!(
-            compact.get(&123).map(String::as_str),
+            compact.get(&123).map(AsRef::as_ref),
             Some("com.example.app")
         );
 
@@ -755,9 +757,27 @@ mod tests {
             "USER PID PPID VSZ RSS WCHAN ADDR S NAME\nu0_a1 456 1 0 0 0 0 S com.example.app:sync\n",
         );
         assert_eq!(
-            full.get(&456).map(String::as_str),
+            full.get(&456).map(AsRef::as_ref),
             Some("com.example.app:sync")
         );
+    }
+
+    #[test]
+    fn a_current_pid_sample_cannot_name_device_history() {
+        let mut names = ProcessNames::default();
+        let t = Instant::now();
+        names.update_ps(Some(parse_processes("PID NAME\n42 new.owner")), t, t);
+        for (dump, tail, since, expected) in [
+            (false, None, None, Some("new.owner")),
+            (true, None, None, None),
+            (false, Some("2"), None, None),
+            (false, None, Some("123.45"), None),
+        ] {
+            let scope = CaptureScope::from_inputs(dump, tail, since).unwrap();
+            let row = LogEntry::new("", 42, 42, "App", Level::Info, "old row");
+            let (log, _) = QueuedLogEntry::from(row).attributed(&mut names, &scope);
+            assert_eq!(log.process.as_deref(), expected);
+        }
     }
 
     #[test]
