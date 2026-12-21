@@ -33,6 +33,7 @@ fn run_worker(mode: &str) -> PathBuf {
         .env("CIALLOGCAT_CONFIG_TEST_MODE", mode)
         .env("XDG_CONFIG_HOME", root.join("xdg"))
         .env("HOME", root.join("home"))
+        .env("APPDATA", root.join("roaming"))
         .stdin(Stdio::null())
         .stdout(Stdio::from(log.try_clone().unwrap()))
         .stderr(Stdio::from(log));
@@ -73,14 +74,22 @@ fn old_application_directory_is_not_loaded_or_modified() {
 #[ignore = "internal worker; outer test provides an isolated environment and deadline"]
 fn config_worker() {
     if env::var("CIALLOGCAT_CONFIG_TEST_MODE").unwrap() == "current-name-only" {
-        let root = PathBuf::from(env::var_os("XDG_CONFIG_HOME").unwrap());
+        let (base, expected) = if cfg!(windows) {
+            ("APPDATA", "Ciallogcat")
+        } else {
+            ("XDG_CONFIG_HOME", "ciallogcat")
+        };
+        let root = PathBuf::from(env::var_os(base).unwrap());
         let old = root.join("ciallocat/config.json");
         fs::create_dir_all(old.parent().unwrap()).unwrap();
         let original = br#"{"query":"obsolete settings must not load"}"#;
         fs::write(&old, original).unwrap();
-        assert_eq!(config_path().unwrap(), root.join("ciallogcat/config.json"));
+        assert_eq!(
+            config_path().unwrap(),
+            root.join(expected).join("config.json")
+        );
         assert!(AppConfig::load().filter.query.is_empty());
-        assert!(!root.join("ciallogcat").exists());
+        assert!(!root.join(expected).exists());
         let config = AppConfig {
             filter: FilterSpec {
                 query: "current settings".into(),

@@ -15,8 +15,11 @@ pub struct SavedFilter {
     pub filter: FilterSpec,
 }
 
-#[cfg(not(target_os = "windows"))]
-const APP_DIR: &str = "ciallogcat";
+const APP_DIR: &str = if cfg!(windows) {
+    "Ciallogcat"
+} else {
+    "ciallogcat"
+};
 const CONFIG_FILE: &str = "config.json";
 
 /// Window theme. Absent in configs written before the settings panel; those
@@ -86,16 +89,11 @@ impl AppConfig {
 
     fn load_from(path: Option<PathBuf>) -> Self {
         // A first run (no settings file yet) starts in English.
-        let first_run = || Self {
-            language: Some(Language::En),
-            ..Self::default()
-        };
-        let Some(path) = path else {
-            return first_run();
-        };
-        let contents = fs::read_to_string(&path);
-        let Ok(contents) = contents else {
-            return first_run();
+        let Some(contents) = path.and_then(|p| fs::read_to_string(p).ok()) else {
+            return Self {
+                language: Some(Language::En),
+                ..Default::default()
+            };
         };
         let mut config: Self = serde_json::from_str(&contents).unwrap_or_default();
         // An existing file without the field predates the language setting.
@@ -113,9 +111,7 @@ impl AppConfig {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let contents = serde_json::to_string_pretty(self)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        fs::write(path, contents)
+        fs::write(path, serde_json::to_vec_pretty(self)?)
     }
 }
 
@@ -124,22 +120,13 @@ pub fn config_path() -> Option<PathBuf> {
         return Some(PathBuf::from(path).join(CONFIG_FILE));
     }
 
-    #[cfg(target_os = "windows")]
-    {
-        env::var_os("APPDATA")
-            .map(PathBuf::from)
-            .map(|path| path.join("Ciallogcat").join(CONFIG_FILE))
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    {
-        if let Some(path) = env::var_os("XDG_CONFIG_HOME") {
-            return Some(PathBuf::from(path).join(APP_DIR).join(CONFIG_FILE));
-        }
-        env::var_os("HOME")
-            .map(PathBuf::from)
-            .map(|path| path.join(".config").join(APP_DIR).join(CONFIG_FILE))
-    }
+    #[cfg(windows)]
+    let base = env::var_os("APPDATA").map(PathBuf::from);
+    #[cfg(not(windows))]
+    let base = env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| Some(PathBuf::from(env::var_os("HOME")?).join(".config")));
+    Some(base?.join(APP_DIR).join(CONFIG_FILE))
 }
 
 #[cfg(test)]
@@ -223,6 +210,6 @@ mod tests {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 #[path = "../tests/support/config_integration.rs"]
 mod integration_tests;
