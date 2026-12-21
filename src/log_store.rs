@@ -118,7 +118,7 @@ impl LogStore {
         self.len += 1;
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = &LogEntry> {
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &LogEntry> {
         self.chunks.iter().flat_map(|chunk| chunk.entries.iter())
     }
 

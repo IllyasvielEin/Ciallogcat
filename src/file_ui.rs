@@ -19,42 +19,25 @@ pub enum FileAction {
 }
 use FileAction::*;
 
-pub enum Task {
-    Open(PathBuf, usize),
-    Save(PathBuf, Box<Document>, Option<FilterSpec>),
-}
 type Loaded = Option<(PathBuf, Document)>;
-fn execute(job: Task, cancel: &AtomicBool) -> io::Result<Loaded> {
-    match job {
-        Task::Open(path, budget) => {
-            if !path.is_file() {
-                return Err(io::Error::other("Expected a regular JSONL file"));
-            }
-            let reader = BufReader::with_capacity(65536, File::open(&path)?);
-            Ok(Some((path, document::load(reader, budget, cancel)?)))
-        }
-        Task::Save(path, doc, spec) => {
-            let export = if let Some(spec) = spec {
-                let selected = filter::scan((doc.entries.clone(), spec.clone(), 0), cancel)
-                    .map_err(io::Error::other)?;
-                Some((selected.matches, json!(spec)))
-            } else {
-                None
-            };
-            file_io::write_new_file(&path, cancel, |out| {
-                document::write_snapshot(
-                    out,
-                    *doc,
-                    export
-                        .as_ref()
-                        .map(|(rows, s)| (rows.as_slice(), s.clone())),
-                    cancel,
-                )
-            })?;
-            Ok(None)
-        }
+
+fn open(path: PathBuf, budget: usize, cancel: &AtomicBool) -> io::Result<Loaded> {
+    if !path.is_file() {
+        return Err(io::Error::other("Expected a regular JSONL file"));
+    }
+    let reader = BufReader::with_capacity(65536, File::open(&path)?);
+    Ok(Some((path, document::load(reader, budget, cancel)?)))
+}
+
+fn retained(entries: &LogStore) -> Summary {
+    let seq = |e: &model::LogEntry| e.provenance.map(|p| p.seq);
+    Summary {
+        first: entries.iter().next().and_then(seq),
+        last: entries.iter().next_back().and_then(seq),
+        count: entries.len() as u64,
     }
 }
+
 #[derive(Default)]
 pub struct Files {
     pub opened: Loaded,
@@ -83,17 +66,6 @@ impl CiallogcatApp {
         }
         let s = &self.live.source;
         let entries = self.view.entries.clone();
-        let summary = Summary {
-            first: entries
-                .iter()
-                .next()
-                .and_then(|e| e.provenance.map(|p| p.seq)),
-            last: entries
-                .len()
-                .checked_sub(1)
-                .and_then(|i| entries[i].provenance.map(|p| p.seq)),
-            count: entries.len() as u64,
-        };
         let mut header = DocumentHeader::live(s.session.id(), s.serial.clone(), s.buffers.clone());
         header.source.capture_scope = s.scope.clone();
         header.source.device_diagnostics = self
@@ -108,7 +80,7 @@ impl CiallogcatApp {
         } else {
             "stopped"
         };
-        let mut end = summary.finish(&header, s.facts.snapshot(state));
+        let mut end = retained(&entries).finish(&header, s.facts.snapshot(state));
         end.scope.omitted_before = Some(s.facts.omitted());
         Document {
             header,
@@ -125,19 +97,23 @@ impl CiallogcatApp {
         if !self.file_allowed(action) {
             return;
         }
-        let job = if action == Open {
-            Task::Open(path.clone(), self.cfg.memory_limit_mib * MIB)
-        } else {
-            Task::Save(
-                path.clone(),
-                Box::new(self.snapshot()),
-                (action == Export).then(|| self.cfg.filter.clone()),
-            )
-        };
         self.files.path = path.display().to_string();
         self.files.retry = None;
         self.files.running = Some(action);
-        self.files.worker.submit(self.wake.clone(), job, execute);
+        let budget = self.cfg.memory_limit_mib * MIB;
+        let doc = (action != Open).then(|| self.snapshot());
+        let spec = (action == Export).then(|| self.cfg.filter.clone());
+        self.files
+            .worker
+            .submit(self.wake.clone(), path, move |path, cancel| {
+                let Some(doc) = doc else {
+                    return open(path, budget, cancel);
+                };
+                file_io::write_new_file(&path, cancel, |out| {
+                    document::write_snapshot(out, doc, spec.as_ref(), cancel)
+                })?;
+                Ok(None)
+            });
         self.notice = None;
         self.dialog = None;
     }
@@ -219,28 +195,25 @@ impl CiallogcatApp {
             tr!("输入新文件路径。保存固定快照，不包含后续到达的日志；已有文件不会被覆盖。")
         });
         if !opening {
-            let retained = self.view.entries.len();
-            if action == Export {
-                ui.label(tr!(
+            let Summary { first, last, count } = retained(&self.view.entries);
+            ui.label(if action == Export {
+                tr!(
                     "当前匹配 %{matched} / 保留 %{retained} 条；导出保留筛选条件及采集事实。",
                     matched = self.view.matches.len(),
-                    retained = retained
-                ));
+                    retained = count
+                )
             } else {
-                ui.label(tr!(
+                tr!(
                     "当前保留 %{retained} 条；包括未匹配筛选的记录。",
-                    retained = retained
+                    retained = count
+                )
+            });
+            if let (Some(first), Some(last)) = (first, last) {
+                ui.label(tr!(
+                    "来源保留范围：seq %{first}–%{last}；范围内可能有筛选或历史缺口。",
+                    first = first,
+                    last = last
                 ));
-            }
-            if retained > 0 {
-                let seq = |i: usize| self.view.entries[i].provenance.map(|p| p.seq);
-                if let (Some(first), Some(last)) = (seq(0), seq(retained - 1)) {
-                    ui.label(tr!(
-                        "来源保留范围：seq %{first}–%{last}；范围内可能有筛选或历史缺口。",
-                        first = first,
-                        last = last
-                    ));
-                }
             }
             if action == SaveFirst {
                 ui.label(tr!("保存成功后打开文件。当前采集已停止。"));

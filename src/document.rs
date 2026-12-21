@@ -5,6 +5,7 @@ use std::sync::{Arc, atomic::AtomicBool};
 use crate::{
     capture_scope::CaptureScope,
     file_io::check_cancel,
+    filter::{self, FilterSpec},
     log_store::LogStore,
     model::{Level, LogBuffer, LogEntry, LogEntryKind, ProcessSource, TextLoss},
     session::{RecordIdentity, SessionId},
@@ -386,33 +387,32 @@ pub fn load(mut reader: impl BufRead, budget: usize, cancel: &AtomicBool) -> io:
 pub fn write_snapshot(
     mut writer: impl Write,
     mut doc: Document,
-    selection: Option<(&[usize], Value)>,
+    selection: Option<&FilterSpec>,
     cancel: &AtomicBool,
 ) -> io::Result<u64> {
     let mut summary = Summary::default();
     let mut line = Vec::new();
+    check_cancel(cancel)?;
     doc.header.validate()?;
+    let mut matcher = None;
+    if let Some(spec) = selection {
+        matcher = filter::compile_matcher(spec).map_err(io::Error::other)?;
+        let scope = &mut doc.end.scope;
+        scope.kind = "filtered".into();
+        scope.filter = Some(match scope.filter.take() {
+            Some(prev) => serde_json::json!({"and":[prev, spec]}),
+            None => serde_json::to_value(spec)?,
+        });
+    }
     doc.header.derived_from_artifact = Some(doc.header.artifact_id);
     doc.header.artifact_id = SessionId::new_v4();
     encode(&mut line, &doc.header)?;
     writer.write_all(&line)?;
-    let entries = &doc.entries;
-    let rows: Box<dyn Iterator<Item = &LogEntry>> = if let Some((indices, filter)) = selection {
-        let s = &mut doc.end.scope;
-        s.kind = "filtered".into();
-        s.filter = Some(match s.filter.take() {
-            Some(prev) => serde_json::json!({"and":[prev,filter]}),
-            None => filter,
-        });
-        if indices.iter().any(|&i| i >= entries.len()) {
-            return Err(invalid("invalid selection"));
-        }
-        Box::new(indices.iter().map(|&i| &entries[i]))
-    } else {
-        Box::new(entries.iter())
-    };
-    for entry in rows {
+    for entry in doc.entries.iter() {
         check_cancel(cancel)?;
+        if selection.is_some_and(|spec| !filter::entry_matches(entry, spec, matcher.as_ref())) {
+            continue;
+        }
         summary.push(encode_record(&mut line, &doc.header, entry)?)?;
         writer.write_all(&line)?;
     }

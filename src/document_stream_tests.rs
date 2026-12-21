@@ -45,15 +45,14 @@ fn sample() -> Document {
         end,
     }
 }
-fn save(doc: Document, indices: Option<&[usize]>) -> Vec<u8> {
+fn save(doc: Document, pattern: Option<&str>) -> Vec<u8> {
     let mut bytes = Vec::new();
-    let n = write_snapshot(
-        &mut bytes,
-        doc,
-        indices.map(|s| (s, json!({"selection":s}))),
-        &AtomicBool::new(false),
-    )
-    .unwrap();
+    let filter = pattern.map(|q| FilterSpec {
+        query: q.into(),
+        regex: true,
+        ..Default::default()
+    });
+    let n = write_snapshot(&mut bytes, doc, filter.as_ref(), &AtomicBool::new(false)).unwrap();
     assert_eq!(bytes.iter().filter(|&&b| b == b'\n').count() as u64, n + 2);
     bytes
 }
@@ -81,17 +80,22 @@ fn filtered_exports_compose_and_keep_original_identity_range_and_loss() {
         assert_eq!(p.seq, (i + 1) as u64 * 2);
         assert_eq!(p.segment, p.attempt);
     }
-    let first = open(&save(all, Some(&[0, 2]))).unwrap();
-    let second = open(&save(first, Some(&[1]))).unwrap();
+    let first = open(&save(all, Some("beginning|invalid"))).unwrap();
+    let second = open(&save(first, Some("invalid"))).unwrap();
     assert_eq!(second.end.record_count, 1);
     assert_eq!(second.end.first_seq, Some(6));
     assert_eq!(second.end.scope.source_record_count, 3);
     assert_eq!(
-        second.end.scope.filter.as_ref().unwrap()["and"][0]["selection"],
-        json!([0, 2])
+        second.end.scope.filter.as_ref().unwrap()["and"][0]["query"],
+        "beginning|invalid"
     );
     assert_eq!(second.end.capture.known_gaps, doc.end.capture.known_gaps);
-    assert!(open(&save(doc, Some(&[]))).unwrap().entries.is_empty());
+    assert!(
+        open(&save(doc, Some("no match")))
+            .unwrap()
+            .entries
+            .is_empty()
+    );
 }
 #[test]
 fn invalid_structure_and_fabricated_metadata_fail_the_entire_load() {
@@ -138,7 +142,23 @@ fn cancellation_size_budget_and_short_writes_cannot_publish_success() {
     assert!(load(bytes.as_slice(), 1024, &AtomicBool::new(false)).is_err());
     let stopped = AtomicBool::new(true);
     assert!(load(bytes.as_slice(), BUDGET, &stopped).is_err());
-    assert!(write_snapshot(Vec::new(), doc.clone(), None, &stopped).is_err());
+    let mut output = Vec::new();
+    assert!(write_snapshot(&mut output, doc.clone(), None, &stopped).is_err());
+    let invalid = FilterSpec {
+        query: "[".into(),
+        regex: true,
+        ..Default::default()
+    };
+    assert!(
+        write_snapshot(
+            &mut output,
+            doc.clone(),
+            Some(&invalid),
+            &AtomicBool::new(false)
+        )
+        .is_err()
+    );
+    assert!(output.is_empty());
     assert!(write_snapshot(&mut [0u8; 12][..], doc, None, &AtomicBool::new(false)).is_err());
     let mut buf = vec![b' '; MAX_RECORD_BYTES as usize];
     assert_eq!(

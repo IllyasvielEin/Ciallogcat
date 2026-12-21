@@ -31,7 +31,7 @@ fn make(dir: &Directory, n: usize) -> PathBuf {
 }
 
 fn read(path: PathBuf) -> Document {
-    execute(Task::Open(path, 64 * MIB), &AtomicBool::new(false))
+    open(path, 64 * MIB, &AtomicBool::new(false))
         .unwrap()
         .unwrap()
         .1
@@ -137,8 +137,8 @@ fn malformed_oversized_and_cancelled_imports_preserve_the_current_view() {
     h.app.files.cancel();
     h.settle();
     assert!(h.app.files.retry.is_none() && h.app.files.candidate.is_none());
-    assert!(execute(Task::Open(good.clone(), 1), &AtomicBool::new(false)).is_err());
-    assert!(execute(Task::Open(good, 64 * MIB), &AtomicBool::new(true)).is_err());
+    assert!(open(good.clone(), 1, &AtomicBool::new(false)).is_err());
+    assert!(open(good, 64 * MIB, &AtomicBool::new(true)).is_err());
     assert_eq!(h.app.view.entries.len(), 2);
     assert_eq!(source, h.app.live.source.session.id());
 }
