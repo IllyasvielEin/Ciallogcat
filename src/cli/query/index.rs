@@ -26,9 +26,18 @@ struct Directory {
 fn bad() -> io::Error {
     io::Error::other("invalid or stale sidecar")
 }
-fn stamp(file: &File) -> io::Result<u64> {
+fn stamp(file: &File) -> io::Result<[u64; 3]> {
     let m = file.metadata()?;
-    Ok(hash((source::identity(file)?, m.modified()?, m.len())))
+    let id = source::identity(file)?;
+    Ok([id, m.len(), hash((id, m.modified()?, m.len()))])
+}
+fn header([id, bytes, stamp]: [u64; 3], len: u64) -> Vec<u8> {
+    let mut buf = MAGIC.to_vec();
+    for n in [id, bytes, stamp, len] {
+        buf.extend_from_slice(&n.to_le_bytes());
+    }
+    buf.extend_from_slice(&crc(&buf).to_le_bytes());
+    buf
 }
 fn gram(s: &[u8]) -> [usize; 2] {
     let x = u32::from_le_bytes(s.try_into().unwrap());
@@ -170,18 +179,12 @@ impl Writer {
     }
     pub fn publish(&mut self, bytes: u64) -> io::Result<()> {
         self.flush_chunk()?;
-        let mut head = MAGIC.to_vec();
-        for n in [
-            source::identity(&self.logs)?,
-            bytes,
-            stamp(&self.logs)?,
-            self.len,
-        ] {
-            head.extend_from_slice(&n.to_le_bytes());
+        let source @ [_, actual_bytes, _] = stamp(&self.logs)?;
+        if actual_bytes != bytes {
+            return Err(bad());
         }
-        head.extend_from_slice(&crc(&head).to_le_bytes());
         self.file.rewind()?;
-        self.file.write_all(&head)?;
+        self.file.write_all(&header(source, self.len))?;
         self.file.flush()
     }
 }
@@ -200,7 +203,7 @@ pub(super) fn build(src: &mut Source) -> Result<PathBuf> {
     }
     let temp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
     let original = stamp(src.reader.get_ref())?;
-    let mut writer = Writer::new(temp.reopen()?, File::open(&src.path)?)?;
+    let mut writer = Writer::new(temp.reopen()?, src.reader.get_ref().try_clone()?)?;
     let mut summary = document::Summary::default();
     let mut offset = src.begin;
     src.seek(offset)?;
@@ -213,7 +216,7 @@ pub(super) fn build(src: &mut Source) -> Result<PathBuf> {
     }
     src.validate(summary)?;
     writer.publish(src.bytes)?;
-    if stamp(&writer.logs)? != original {
+    if stamp(&File::open(&src.path)?)? != original {
         return Err(invalid("file changed during indexing"));
     }
     drop(writer);
@@ -297,10 +300,7 @@ pub(super) fn plan(src: &mut Source, f: &Filter, crash: bool, from: u64) -> Opti
         'c' => true,
         'p' => key.parse::<u32>().ok() == f.pid,
         'a' => package_owns_process(&spec.package, key),
-        't' => {
-            key.contains(&spec.tag_include)
-                && (spec.tag_exclude.is_empty() || !key.contains(&spec.tag_exclude))
-        }
+        't' => spec.matches_tag(key),
         'l' => key
             .chars()
             .next()
@@ -318,16 +318,11 @@ pub(super) fn plan(src: &mut Source, f: &Filter, crash: bool, from: u64) -> Opti
         // The live writer flushes rows and index before status advances. The
         // index must describe the actual file, but a reader can have an older
         // published fence. Candidate ordinals below never cross that fence.
-        let indexed_bytes = long(&head[16..]);
+        let source @ [_, actual_bytes, _] = stamp(src.reader.get_ref())?;
         let published_prefix = src.session && src.footer.is_none();
-        if &head[..8] != MAGIC
-            || long(&head[8..]) != source::identity(src.reader.get_ref())?
-            || indexed_bytes != src.reader.get_ref().metadata()?.len()
-            || indexed_bytes < src.bytes
-            || (!published_prefix && indexed_bytes != src.bytes)
-            || long(&head[24..]) != stamp(src.reader.get_ref())?
-            || long(&head[32..]) != len
-            || int(&head[40..]) != crc(&head[..40])
+        if head != header(source, len)
+            || actual_bytes < src.bytes
+            || (!published_prefix && actual_bytes != src.bytes)
         {
             return Err(bad());
         }

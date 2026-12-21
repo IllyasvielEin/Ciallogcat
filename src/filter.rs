@@ -48,30 +48,23 @@ pub fn scan(
 }
 
 pub fn compile_matcher(spec: &FilterSpec) -> Result<Option<Regex>, String> {
-    compile_query(&spec.query, spec.regex, spec.case_sensitive)
-}
-
-pub fn compile_query(
-    query: &str,
-    use_regex: bool,
-    case_sensitive: bool,
-) -> Result<Option<Regex>, String> {
-    if query.is_empty() {
+    if spec.query.is_empty() {
         return Ok(None);
     }
-    let pattern = if use_regex {
-        query.to_owned()
-    } else {
-        regex::escape(query)
-    };
-    RegexBuilder::new(&pattern)
-        .case_insensitive(!case_sensitive)
+    let literal = (!spec.regex).then(|| regex::escape(&spec.query));
+    RegexBuilder::new(literal.as_deref().unwrap_or(&spec.query))
+        .case_insensitive(!spec.case_sensitive)
         .build()
         .map(Some)
         .map_err(|error| format!("Invalid regex: {error}"))
 }
 
 impl FilterSpec {
+    pub fn matches_tag(&self, tag: &str) -> bool {
+        (self.tag_include.is_empty() || tag.contains(&self.tag_include))
+            && (self.tag_exclude.is_empty() || !tag.contains(&self.tag_exclude))
+    }
+
     /// A default Verbose threshold means no level restriction. Any real
     /// metadata predicate (including Tag exclusion) requires an actual log row.
     pub fn requires_log_fields(&self) -> bool {
@@ -85,8 +78,7 @@ impl FilterSpec {
 pub fn entry_matches(entry: &LogEntry, spec: &FilterSpec, matcher: Option<&Regex>) -> bool {
     let metadata_matches = if let Some(fields) = entry.log_fields() {
         entry.matches_package(spec.package.trim())
-            && (spec.tag_include.is_empty() || fields.tag.contains(&spec.tag_include))
-            && (spec.tag_exclude.is_empty() || !fields.tag.contains(&spec.tag_exclude))
+            && spec.matches_tag(&fields.tag)
             && fields.level >= spec.min_level
     } else {
         !spec.requires_log_fields()
@@ -163,6 +155,7 @@ mod tests {
             case_sensitive: true,
         };
         let matcher = compile_matcher(&base).unwrap();
+        let absent = Regex::new("missing").unwrap();
         for kind in [
             crate::model::LogEntryKind::Marker,
             crate::model::LogEntryKind::Unparsed,
@@ -171,11 +164,7 @@ mod tests {
             row.kind = kind;
             // Deliberately populated internal slots must never become observations.
             assert!(entry_matches(&row, &base, matcher.as_ref()));
-            assert!(!entry_matches(
-                &row,
-                &base,
-                compile_query("missing", false, true).unwrap().as_ref()
-            ));
+            assert!(!entry_matches(&row, &base, Some(&absent)));
             for variant in 0..4 {
                 let mut spec = base.clone();
                 match variant {
