@@ -250,6 +250,7 @@ struct CiallogcatApp {
     live: capture_ui::Live,
     view: View,
     files: file_ui::Files,
+    wake: WakeSignal,
     diagnostics: diagnostics_ui::Diagnostics,
     columns: log_table_ui::LogColumns,
     dialog: Option<Dialog>,
@@ -278,13 +279,14 @@ impl CiallogcatApp {
         apply_theme(ctx, cfg.theme_choice());
         i18n::set(cfg.language());
         let wake = wake_signal(ctx);
-        let mut view = View::new(wake.clone());
-        view.schedule(Duration::ZERO);
+        let mut view = View::default();
+        view.reset(LogStore::default(), true);
         Self {
             live: capture_ui::Live::new(&cfg, adb, wake.clone()),
             view,
-            files: file_ui::Files::new(wake.clone()),
-            diagnostics: diagnostics_ui::Diagnostics::new(wake),
+            wake,
+            files: Default::default(),
+            diagnostics: Default::default(),
             columns: Default::default(),
             dialog: None,
             switching: None,
@@ -1008,7 +1010,7 @@ impl CiallogcatApp {
             ui.spinner()
                 .on_hover_text(tr!("筛选中，当前结果可能尚未完整"));
         }
-        if v.copy.pending {
+        if v.copy.pending() {
             if ui
                 .small_button(tr!("取消复制"))
                 .on_hover_text(tr!(

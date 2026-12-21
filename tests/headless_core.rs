@@ -192,7 +192,7 @@ fn public_filter_matches_expected_corpus_with_noop_wake() {
     assert_eq!(store[5].process_name(), "unrelated.app");
     assert_eq!(entries[0].process_name(), "com.example.app");
     assert_eq!(entries.len(), 6, "filter snapshot stays immutable");
-    let worker = Worker::new(WakeSignal::default(), scan);
+    let mut worker = Worker::default();
     let cases = [
         (spec("", Level::Verbose, ".*", false, false), vec![0]),
         (
@@ -241,7 +241,11 @@ fn public_filter_matches_expected_corpus_with_noop_wake() {
             .map(|(index, _)| index)
             .collect();
         assert_eq!(synchronous, expected, "case {generation}");
-        worker.replace(Some((entries.as_ref().clone(), spec, 17)));
+        worker.submit(
+            WakeSignal::default(),
+            (entries.as_ref().clone(), spec, 17),
+            scan,
+        );
         let deadline = Instant::now() + WAIT;
         let result = loop {
             if let Some(result) = worker.take() {
@@ -262,15 +266,13 @@ fn public_filter_matches_expected_corpus_with_noop_wake() {
 #[test]
 fn filter_wakes_after_publication_and_recovers_after_bad_regex() {
     let (tx, rx) = mpsc::channel();
-    let worker = Worker::new(WakeSignal::new(move || tx.send(()).unwrap()), scan);
+    let mut worker = Worker::default();
+    let wake = WakeSignal::new(move || tx.send(()).unwrap());
     let mut store = LogStore::default();
     store.push(LogEntry::marker("needle"));
     for (query, valid) in [("[", false), ("needle", true)] {
-        worker.replace(Some((
-            store.clone(),
-            spec("", Level::Verbose, query, true, false),
-            0,
-        )));
+        let filter = spec("", Level::Verbose, query, true, false);
+        worker.submit(wake.clone(), (store.clone(), filter, 0), scan);
         rx.recv_timeout(WAIT).unwrap();
         let result = worker.take().unwrap();
         if valid {

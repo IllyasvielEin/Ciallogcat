@@ -28,24 +28,17 @@ pub fn build((entries, indices, language): Request, cancel: &AtomicBool) -> Resu
     Ok(text)
 }
 
+#[derive(Default)]
 pub struct Clipboard {
-    worker: Worker<Request, Result<String, String>>,
-    pub pending: bool,
+    worker: Worker<Result<String, String>>,
     pub ready: Option<String>,
 }
 impl Clipboard {
-    pub fn new(wake: WakeSignal) -> Self {
-        Self {
-            worker: Worker::new(wake, build),
-            pending: false,
-            ready: None,
-        }
+    pub fn pending(&self) -> bool {
+        self.worker.busy() || self.ready.is_some()
     }
     pub fn cancel(&mut self) {
-        if self.pending {
-            self.worker.replace(None);
-        }
-        self.pending = false;
+        self.worker.cancel();
         self.ready = None;
     }
     pub fn poll(&mut self) -> Option<String> {
@@ -54,10 +47,7 @@ impl Clipboard {
                 self.ready = Some(text);
                 None
             }
-            Err(e) => {
-                self.pending = false;
-                Some(e)
-            }
+            Err(e) => Some(e),
         }
     }
     pub fn commit(&mut self, ctx: &egui::Context, text: String) {
@@ -96,8 +86,7 @@ impl CiallogcatApp {
                 Err(e) => self.notice = Some(e),
             }
         } else {
-            v.copy.pending = true;
-            v.copy.worker.replace(Some(job));
+            v.copy.worker.submit(wake_signal(ctx), job, build);
         }
     }
 }

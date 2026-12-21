@@ -55,9 +55,10 @@ fn execute(job: Task, cancel: &AtomicBool) -> io::Result<Loaded> {
         }
     }
 }
+#[derive(Default)]
 pub struct Files {
     pub opened: Loaded,
-    worker: Worker<Task, io::Result<Loaded>>,
+    worker: Worker<io::Result<Loaded>>,
     pub path: String,
     pub running: Option<FileAction>,
     pub retry: Option<FileAction>,
@@ -65,22 +66,11 @@ pub struct Files {
     draining: Option<bool>,
 }
 impl Files {
-    pub fn new(wake: WakeSignal) -> Self {
-        Self {
-            worker: Worker::new(wake, execute),
-            path: String::new(),
-            opened: None,
-            running: None,
-            retry: None,
-            candidate: None,
-            draining: None,
-        }
-    }
     pub fn busy(&self) -> bool {
         self.running.is_some() || self.draining.is_some()
     }
     pub fn cancel(&mut self) {
-        self.worker.replace(None);
+        self.worker.cancel();
         self.candidate = None;
         self.draining = None;
         self.running = None;
@@ -147,7 +137,7 @@ impl CiallogcatApp {
         self.files.path = path.display().to_string();
         self.files.retry = None;
         self.files.running = Some(action);
-        self.files.worker.replace(Some(job));
+        self.files.worker.submit(self.wake.clone(), job, execute);
         self.notice = None;
         self.dialog = None;
     }

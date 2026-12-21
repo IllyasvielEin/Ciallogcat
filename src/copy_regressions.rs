@@ -34,7 +34,7 @@ fn ready_large_copy_needs_a_second_click_and_selection_change_cancels_it() {
     for cancel in [true, false] {
         h.key(Key::A, M::COMMAND);
         h.frame(vec![egui::Event::Copy]);
-        assert!(h.app.view.copy.pending);
+        assert!(h.app.view.copy.pending());
         wait(&h.ctx, &mut h.app, |a| a.view.copy.ready.is_some());
         h.paint();
         assert!(h.copied.is_empty());

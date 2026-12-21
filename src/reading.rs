@@ -44,7 +44,7 @@ fn search((matcher, text): (Regex, Arc<str>), cancel: &AtomicBool) -> Hits {
     }
     hits
 }
-type Scan = Worker<(LogStore, FilterSpec, usize), Result<FilterResult, String>>;
+#[derive(Default)]
 pub struct View {
     pub entries: LogStore,
     pub base: usize,
@@ -62,40 +62,13 @@ pub struct View {
     pub hits: Hits,
     pub segments: Vec<Range<usize>>,
     pub copy: copy::Clipboard,
-    scan: Scan,
-    search: Worker<(Regex, Arc<str>), Hits>,
+    scan: Worker<Result<FilterResult, String>>,
+    search: Worker<Hits>,
     due: Option<Instant>,
-    scanning: bool,
     next: usize,
     pub searching: Option<usize>,
 }
 impl View {
-    pub fn new(wake: WakeSignal) -> Self {
-        Self {
-            entries: LogStore::default(),
-            base: 0,
-            epoch: SessionId::new_v4(),
-            matches: vec![],
-            selection: Default::default(),
-            selected: None,
-            context: None,
-            follow: true,
-            reveal: false,
-            scroll: 0.0,
-            restore: None,
-            matcher: None,
-            error: None,
-            hits: Hits::default(),
-            segments: vec![],
-            copy: copy::Clipboard::new(wake.clone()),
-            scan: Worker::new(wake.clone(), filter::scan),
-            search: Worker::new(wake, search),
-            due: None,
-            scanning: false,
-            next: 0,
-            searching: None,
-        }
-    }
     pub fn rows(&self) -> &[usize] {
         self.context.as_ref().map_or(&self.matches, |c| &c.rows)
     }
@@ -103,7 +76,7 @@ impl View {
         self.base + self.entries.len()
     }
     pub fn filtering(&self) -> bool {
-        self.due.is_some() || self.scanning
+        self.due.is_some() || self.scan.busy()
     }
     pub fn busy(&self) -> bool {
         self.filtering() || self.next < self.end()
@@ -147,11 +120,10 @@ impl View {
         self.copy.cancel();
     }
     pub fn schedule(&mut self, delay: Duration) {
-        self.scan.replace(None);
+        self.scan.cancel();
         self.due = Some(Instant::now() + delay);
-        self.scanning = false;
         self.copy.cancel();
-        self.search.replace(None);
+        self.search.cancel();
         self.searching = None;
         self.hits = Hits::default();
     }
@@ -185,12 +157,10 @@ impl View {
                 return;
             }
             self.due = None;
-            self.scanning = true;
-            self.scan
-                .replace(Some((self.entries.clone(), filter.clone(), self.base)));
+            let job = (self.entries.clone(), filter.clone(), self.base);
+            self.scan.submit(wake_signal(ctx), job, filter::scan);
         }
         if let Some(result) = self.scan.take() {
-            self.scanning = false;
             self.error = None;
             match result {
                 Ok(r) => {
@@ -209,7 +179,7 @@ impl View {
                 }
             }
         }
-        if self.scanning {
+        if self.scan.busy() {
             return;
         }
         if self.error.is_some() {
@@ -245,11 +215,13 @@ impl View {
                 .map(|i| reading_ui::segments(&self.entries[i - self.base].message))
                 .unwrap_or_default();
             self.hits = Hits::default();
-            self.search.replace(
-                self.selected
-                    .zip(self.matcher.clone())
-                    .map(|(i, m)| (m, self.entries[i - self.base].message.clone())),
-            );
+            if let Some((i, matcher)) = self.selected.zip(self.matcher.clone()) {
+                let text = self.entries[i - self.base].message.clone();
+                self.search
+                    .submit(wake_signal(ctx), (matcher, text), search);
+            } else {
+                self.search.cancel();
+            }
         }
         if let Some(result) = self.search.take() {
             self.hits = result;

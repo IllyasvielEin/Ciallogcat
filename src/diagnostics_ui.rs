@@ -2,35 +2,15 @@
 use super::*;
 use ciallogcat::diagnostics;
 
-type Request = (PathBuf, String, Vec<LogBuffer>);
+#[derive(Default)]
 pub struct Diagnostics {
     pub report: Option<Value>,
-    pub worker: Worker<Request, Value>,
-    running: bool,
+    worker: Worker<Value>,
 }
 impl Diagnostics {
-    pub fn new(wake: WakeSignal) -> Self {
-        let collect = |(adb, serial, buffers): Request, cancel: &AtomicBool| {
-            diagnostics::collect(
-                &adb,
-                &serial,
-                &buffers,
-                Duration::from_secs(10),
-                Duration::from_secs(2),
-                16384,
-                cancel,
-            )
-        };
-        Self {
-            worker: Worker::new(wake, collect),
-            report: None,
-            running: false,
-        }
-    }
     pub fn poll(&mut self) {
         if let Some(report) = self.worker.take() {
             self.report = Some(report);
-            self.running = false;
         }
     }
 }
@@ -38,12 +18,22 @@ impl CiallogcatApp {
     pub fn diagnose(&mut self) {
         self.dialog = Some(Dialog::Diagnostics);
         if let (Some(path), Some(serial)) = (&self.live.adb, &self.live.device) {
-            self.diagnostics.worker.replace(Some((
-                path.clone(),
-                serial.clone(),
-                self.cfg.buffers.clone(),
-            )));
-            self.diagnostics.running = true;
+            let request = (path.clone(), serial.clone(), self.cfg.buffers.clone());
+            self.diagnostics.worker.submit(
+                self.wake.clone(),
+                request,
+                |(adb, serial, buffers), cancel| {
+                    diagnostics::collect(
+                        &adb,
+                        &serial,
+                        &buffers,
+                        Duration::from_secs(10),
+                        Duration::from_secs(2),
+                        16384,
+                        cancel,
+                    )
+                },
+            );
         }
     }
     pub fn diagnostics_ui(&mut self, ui: &mut egui::Ui) {
@@ -52,11 +42,10 @@ impl CiallogcatApp {
             "本机日志内存预算 %{limit} MiB，不含队列、快照、剪贴板或总 RSS；设备 logd buffer 容量见下方。",
             limit = self.cfg.memory_limit_mib
         ));
-        if self.diagnostics.running {
+        if self.diagnostics.worker.busy() {
             ui.spinner();
             if ui.button(tr!("取消查询")).clicked() {
-                self.diagnostics.worker.replace(None);
-                self.diagnostics.running = false;
+                self.diagnostics.worker.cancel();
             }
         } else if self.live.device.is_none() || self.live.adb.is_none() {
             ui.label(tr!("请选择设备并配置 ADB 后查询。已有报告仍可查看。"));
