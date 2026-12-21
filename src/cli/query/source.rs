@@ -50,7 +50,6 @@ pub(super) struct Source {
     pub end: Position,
     pub bytes: u64,
     pub count: u64,
-    pub finalized: bool,
     pub active: bool,
     pub id: u64,
     pub path: PathBuf,
@@ -88,11 +87,10 @@ impl Source {
         let header =
             document::read_header(&mut reader.by_ref().take(bytes), &mut line).map_err(invalid)?;
         let begin = line.len() as u64;
-        let stamp = if session {
-            None
-        } else {
-            Some((bytes, meta.modified()?))
-        };
+        let stamp = (!session)
+            .then(|| meta.modified())
+            .transpose()?
+            .map(|t| (bytes, t));
         let id = hash((
             path.canonicalize()?,
             identity(reader.get_ref())?,
@@ -115,7 +113,6 @@ impl Source {
             count: 0,
             active: false,
             status: Value::Null,
-            finalized: false,
             footer: None,
             reads: begin,
         };
@@ -147,17 +144,16 @@ impl Source {
         {
             let end: ArtifactEnd = serde_json::from_slice(&src.line)?;
             end.validate(&src.header).map_err(invalid)?;
-            let seq = end.last_seq.unwrap_or(0);
-            if session && (seq != src.end.seq || end.record_count != src.count) {
+            let seq = end.records.last.unwrap_or(0);
+            if session && (seq != src.end.seq || end.records.count != src.count) {
                 return Err(invalid("footer outside session boundary"));
             }
             if !session {
                 src.status = json!({"state":"offline","capture_completeness":end.capture.completeness,
                 "known_gap_count":end.capture.known_gaps.len(),"capture_state":end.capture.state});
             }
-            src.count = end.record_count;
+            src.count = end.records.count;
             src.end = Position { offset: last, seq };
-            src.finalized = true;
             src.footer = Some(end);
         } else if last < bytes && src.row()?.provenance.unwrap().seq != src.end.seq {
             return Err(invalid("wrong published sequence"));
@@ -196,7 +192,7 @@ impl Source {
     pub fn validate(&self, summary: Summary) -> Result<()> {
         if summary.count != self.count
             || summary.last.unwrap_or(0) != self.end.seq
-            || self.footer.as_ref().is_some_and(|f| f.summary() != summary)
+            || self.footer.as_ref().is_some_and(|f| f.records != summary)
         {
             return Err(invalid("record range disagrees with footer or status"));
         }

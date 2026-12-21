@@ -113,17 +113,19 @@ pub struct ArtifactEnd {
     pub schema_version: u8,
     pub artifact_id: SessionId,
     pub finalized: bool,
-    pub record_count: u64,
-    pub first_seq: Option<u64>,
-    pub last_seq: Option<u64>,
+    #[serde(flatten)]
+    pub records: Summary,
     pub scope: ExportScope,
     pub capture: CaptureStatus,
 }
 
-#[derive(Default, PartialEq, Debug, Clone, Copy)]
+#[derive(Default, PartialEq, Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct Summary {
+    #[serde(rename = "record_count")]
     pub count: u64,
+    #[serde(rename = "first_seq")]
     pub first: Option<u64>,
+    #[serde(rename = "last_seq")]
     pub last: Option<u64>,
 }
 impl Summary {
@@ -142,9 +144,7 @@ impl Summary {
             schema_version: SCHEMA_VERSION,
             artifact_id: header.artifact_id,
             finalized: true,
-            record_count: self.count,
-            first_seq: self.first,
-            last_seq: self.last,
+            records: self,
             capture,
             scope: ExportScope {
                 kind: "retained".into(),
@@ -165,13 +165,6 @@ impl Summary {
     }
 }
 impl ArtifactEnd {
-    pub fn summary(&self) -> Summary {
-        Summary {
-            count: self.record_count,
-            first: self.first_seq,
-            last: self.last_seq,
-        }
-    }
     pub fn validate(&self, h: &DocumentHeader) -> io::Result<()> {
         let s = &self.scope;
         let source = Summary {
@@ -180,11 +173,11 @@ impl ArtifactEnd {
             last: s.source_last_seq,
         };
         let valid_scope = match (&*s.kind, &s.filter) {
-            ("retained", None) => source == self.summary(),
+            ("retained", None) => source == self.records,
             ("filtered", Some(_)) => {
-                source.count >= self.record_count
-                    && self.first_seq.is_none_or(|n| Some(n) >= source.first)
-                    && self.last_seq <= source.last
+                source.count >= self.records.count
+                    && self.records.first.is_none_or(|n| Some(n) >= source.first)
+                    && self.records.last <= source.last
             }
             _ => false,
         };
@@ -192,7 +185,7 @@ impl ArtifactEnd {
             || self.kind != "artifact_end"
             || !self.finalized
             || self.artifact_id != h.artifact_id
-            || !self.summary().valid()
+            || !self.records.valid()
             || !source.valid()
             || !valid_scope
             || !matches!(&*self.capture.completeness, "unknown" | "partial")
@@ -362,7 +355,7 @@ pub fn load(mut reader: impl BufRead, budget: usize, cancel: &AtomicBool) -> io:
         if reader.fill_buf()?.is_empty() {
             let end: ArtifactEnd = serde_json::from_slice(&buf)?;
             end.validate(&header)?;
-            if end.summary() != summary {
+            if end.records != summary {
                 return Err(invalid("footer count or range mismatch"));
             }
             if buf.len() > remaining {

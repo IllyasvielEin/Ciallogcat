@@ -82,8 +82,8 @@ fn filtered_exports_compose_and_keep_original_identity_range_and_loss() {
     }
     let first = open(&save(all, Some("beginning|invalid"))).unwrap();
     let second = open(&save(first, Some("invalid"))).unwrap();
-    assert_eq!(second.end.record_count, 1);
-    assert_eq!(second.end.first_seq, Some(6));
+    assert_eq!(second.end.records.count, 1);
+    assert_eq!(second.end.records.first, Some(6));
     assert_eq!(second.end.scope.source_record_count, 3);
     assert_eq!(
         second.end.scope.filter.as_ref().unwrap()["and"][0]["query"],

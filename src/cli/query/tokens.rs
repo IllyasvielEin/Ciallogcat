@@ -101,7 +101,6 @@ impl Cursor {
             src.end = self.end;
             src.count = self.count;
             src.footer = None;
-            src.finalized = false;
         }
         Ok(())
     }

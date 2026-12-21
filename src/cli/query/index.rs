@@ -319,7 +319,7 @@ pub(super) fn plan(src: &mut Source, f: &Filter, crash: bool, from: u64) -> Opti
         // index must describe the actual file, but a reader can have an older
         // published fence. Candidate ordinals below never cross that fence.
         let indexed_bytes = long(&head[16..]);
-        let published_prefix = src.session && !src.finalized;
+        let published_prefix = src.session && src.footer.is_none();
         if &head[..8] != MAGIC
             || long(&head[8..]) != source::identity(src.reader.get_ref())?
             || indexed_bytes != src.reader.get_ref().metadata()?.len()

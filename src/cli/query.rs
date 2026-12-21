@@ -377,7 +377,7 @@ pub(super) fn run(cmd: &str, mut a: Args) -> Result<()> {
                     && src
                         .footer
                         .as_ref()
-                        .is_some_and(|end| end.first_seq != Some(seq)))
+                        .is_some_and(|end| end.records.first != Some(seq)))
             {
                 return Err(invalid("out-of-order sequence or incorrect boundary"));
             }
@@ -442,11 +442,11 @@ pub(super) fn run(cmd: &str, mut a: Args) -> Result<()> {
     if unresolved > 0 && !f.package.is_empty() {
         warnings.push(json!({"code":"package_unresolved","records":unresolved,"message":"Unknown process names. Try --pid or --tag."}));
     }
-    let finalized = complete && src.finalized && !cursor.suffix;
+    let finalized = complete && src.footer.is_some() && !cursor.suffix;
     let mut response = json!({"type":cmd,"schema_version":3,"source_schema_version":src.header.schema_version,
         "artifact_id":src.header.artifact_id,"mode":mode,"next_cursor":cursor.token(),"complete":complete,"has_more":!complete,
         "artifact_finalized":finalized,"source_status":src.status,"snapshot":src.end,"warnings":warnings,
-        "validation":{"scope":if cursor.suffix{"tail_suffix"}else{"full_prefix"},"footer_seen":src.finalized},
+        "validation":{"scope":if cursor.suffix{"tail_suffix"}else{"full_prefix"},"footer_seen":src.footer.is_some()},
         "scan":{"records":scanned,"bytes":bytes,"file_bytes_read":reads,"start_offset":first.offset,"next_offset":cursor.at.offset,
             "last_seq":cursor.at.seq,"stop_reason":stop,"indexed":used_index},
         "evidence":{"summary":"Complete covers this query boundary only. Capture gaps may be unknown."}});
