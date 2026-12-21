@@ -33,60 +33,52 @@ impl Cursor {
             (true, false) => "t",
             _ => "s",
         };
-        let Self {
-            id,
-            end,
-            count,
-            at,
-            seen,
-            filter,
-            anchor,
-            ..
-        } = self;
+        let end = self.end;
+        let at = self.at;
         format!(
-            "{mode}.{id:x}.{:x}.{:x}.{count:x}.{:x}.{:x}.{seen:x}.{filter:x}.{anchor:x}",
-            end.offset, end.seq, at.offset, at.seq
+            "{mode}.{:x}.{:x}.{:x}.{:x}.{:x}.{:x}.{:x}.{:x}.{:x}",
+            self.id,
+            end.offset,
+            end.seq,
+            self.count,
+            at.offset,
+            at.seq,
+            self.seen,
+            self.filter,
+            self.anchor
         )
     }
     pub fn parse(s: &str) -> Result<Self> {
-        let bad = || {
-            error(
-                "invalid_cursor",
-                "invalid cursor, restart without --cursor",
-                3,
-            )
-        };
-        let Some((mode @ ("s" | "t" | "m"), body)) = s.split_once('.') else {
-            return Err(bad());
-        };
+        let bad = || error("invalid_cursor", "restart without --cursor", 3);
         if s.len() > 160 {
             return Err(bad());
         }
-        let numbers = body
-            .split('.')
-            .map(|v| u64::from_str_radix(v, 16))
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|_| bad())?;
-        let [id, limit, last, count, offset, seq, seen, filter, anchor] =
-            numbers.try_into().map_err(|_| bad())?;
-        let c = Self {
-            id,
+        let mut parts = s.split('.');
+        let mode = parts.next().ok_or_else(bad)?;
+        let mut number =
+            || u64::from_str_radix(parts.next().ok_or_else(bad)?, 16).map_err(|_| bad());
+        let cursor = Self {
+            id: number()?,
             end: Position {
-                offset: limit,
-                seq: last,
+                offset: number()?,
+                seq: number()?,
             },
-            count,
-            at: Position { offset, seq },
-            seen,
-            filter,
-            anchor,
+            count: number()?,
+            at: Position {
+                offset: number()?,
+                seq: number()?,
+            },
+            seen: number()?,
+            filter: number()?,
+            anchor: number()?,
             tail: mode != "s",
             suffix: mode == "m",
         };
-        if offset == 0 || limit == 0 || c.token() != s {
+        // Re-encoding also rejects unknown modes, noncanonical numbers and trailing fields.
+        if cursor.at.offset == 0 || cursor.end.offset == 0 || cursor.token() != s {
             return Err(bad());
         }
-        Ok(c)
+        Ok(cursor)
     }
     pub fn bind(&mut self, src: &mut Source) -> Result<()> {
         if self.at.offset == 0 && self.end.offset == 0 && self.id == 0 {

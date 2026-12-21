@@ -1,7 +1,7 @@
 //! Terminal formatting is independent of the filter and stored evidence.
 use super::*;
 use ciallogcat::model::LogEntry;
-use jiff::{Timestamp, tz::TimeZone};
+use jiff::tz::TimeZone;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -9,8 +9,7 @@ pub(super) struct Text {
     format: String,
     display: String,
     explicit: bool,
-    zone: TimeZone,
-    fallback: bool,
+    zone: Option<TimeZone>,
     width: usize,
     truncated: u64,
 }
@@ -33,8 +32,7 @@ impl Text {
             format,
             display,
             explicit,
-            fallback: zone.is_none(),
-            zone: zone.unwrap_or(TimeZone::UTC),
+            zone,
             width: a.number("process-width", 32, 0, 4096)? as usize,
             truncated: 0,
         })
@@ -59,35 +57,25 @@ impl Text {
         if self.format == "epoch" {
             return format!("{}{label}", epoch());
         }
-        let Some(t) = i64::try_from(ms)
-            .ok()
-            .and_then(|ms| Timestamp::from_millisecond(ms).ok())
-        else {
+        let Some(t) = query_filter::calendar(i128::from(ms) * 1_000_000) else {
             return format!("{} [received; calendar-unavailable]", epoch());
         };
-        let mut z = t.to_zoned(self.zone.clone());
-        let mut note = if self.fallback {
+        let mut z = t.to_zoned(self.zone.clone().unwrap_or(TimeZone::UTC));
+        let rfc = self.format == "rfc3339";
+        let note = if self.zone.is_none() {
             " [local-timezone-unavailable; shown-in-utc]"
+        } else if rfc && z.offset().seconds() % 60 != 0 {
+            z = t.to_zoned(TimeZone::UTC);
+            " [local-offset-unrepresentable; shown-in-utc]"
         } else {
             ""
         };
-        let rfc = self.format == "rfc3339";
-        if rfc && z.offset().seconds() % 60 != 0 {
-            z = t.to_zoned(TimeZone::UTC);
-            note = " [local-offset-unrepresentable; shown-in-utc]";
-        }
-        let sep = if rfc { 'T' } else { ' ' };
-        let offset = if rfc && z.offset().seconds() == 0 {
-            "Z".into()
-        } else {
-            z.strftime("%:z").to_string()
+        let pattern = match (rfc, z.offset().seconds()) {
+            (true, 0) => "%FT%T%.3fZ",
+            (true, _) => "%FT%T%.3f%:z",
+            _ => "%F %T%.3f%:z",
         };
-        format!(
-            "{}{sep}{}.{:03}{offset}{label}{note}",
-            z.date(),
-            z.strftime("%H:%M:%S"),
-            ms % 1000
-        )
+        format!("{}{label}{note}", z.strftime(pattern))
     }
     pub fn write(&mut self, out: &mut impl Write, e: &LogEntry) -> Result<()> {
         let device = || {
@@ -129,42 +117,31 @@ impl Text {
 /// on both sides so renderer/process suffixes remain useful. Only this derived
 /// display field changes: the original record and message stay untouched.
 fn process_field(name: &str, width: usize) -> (String, bool) {
+    fn fit<'a>(clusters: impl Iterator<Item = &'a str>, mut remaining: usize) -> usize {
+        let mut bytes = 0;
+        for cluster in clusters {
+            let Some(rest) = remaining.checked_sub(cluster.width()) else {
+                break;
+            };
+            bytes += cluster.len();
+            remaining = rest;
+        }
+        bytes
+    }
     if width == 0 {
         return (name.to_owned(), false);
     }
-    let original_width = UnicodeWidthStr::width(name);
-    if original_width <= width {
-        return (
-            format!("{name}{}", " ".repeat(width - original_width)),
-            false,
-        );
-    }
-    let left_budget = (width - 1) / 2;
-    let right_budget = width - 1 - left_budget;
-    let mut prefix_end = 0;
-    let mut left_width = 0;
-    for (offset, grapheme) in name.grapheme_indices(true) {
-        let columns = UnicodeWidthStr::width(grapheme);
-        if left_width + columns > left_budget {
-            break;
-        }
-        left_width += columns;
-        prefix_end = offset + grapheme.len();
-    }
-    let mut suffix_start = name.len();
-    let mut right_width = 0;
-    for (offset, grapheme) in name.grapheme_indices(true).rev() {
-        let columns = UnicodeWidthStr::width(grapheme);
-        if offset < prefix_end || right_width + columns > right_budget {
-            break;
-        }
-        right_width += columns;
-        suffix_start = offset;
-    }
-    let compact = format!("{}…{}", &name[..prefix_end], &name[suffix_start..]);
-    let columns = UnicodeWidthStr::width(compact.as_str());
-    (
-        format!("{compact}{}", " ".repeat(width.saturating_sub(columns))),
-        true,
-    )
+    let truncated = name.width() > width;
+    let mut rendered = if truncated {
+        let left = fit(name.graphemes(true), (width - 1) / 2);
+        let right = fit(name[left..].graphemes(true).rev(), width / 2);
+        format!("{}…{}", &name[..left], &name[name.len() - right..])
+    } else {
+        name.to_owned()
+    };
+    rendered.extend(std::iter::repeat_n(
+        ' ',
+        width.saturating_sub(rendered.width()),
+    ));
+    (rendered, truncated)
 }

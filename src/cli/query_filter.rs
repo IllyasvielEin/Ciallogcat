@@ -8,6 +8,13 @@ use ciallogcat::{
 use jiff::Timestamp;
 use regex::Regex;
 
+/// Jiff 0.2.38's from_nanosecond checks the integer width but may construct
+/// an out-of-calendar timestamp. Use its checked seconds constructor instead.
+pub(super) fn calendar(ns: i128) -> Option<Timestamp> {
+    let secs = i64::try_from(ns / 1_000_000_000).ok()?;
+    Timestamp::new(secs, (ns % 1_000_000_000) as i32).ok()
+}
+
 pub(super) struct Filter {
     pub spec: FilterSpec,
     pub pid: Option<u32>,
@@ -80,11 +87,7 @@ impl Filter {
     }
     pub fn window(&self) -> Value {
         let bound = |ns: i128| {
-            let time = (Timestamp::MIN.as_nanosecond()..=Timestamp::MAX.as_nanosecond())
-                .contains(&ns)
-                .then(|| Timestamp::from_nanosecond(ns).ok())
-                .flatten()
-                .map(|t| t.to_string());
+            let time = calendar(ns).map(|t| t.to_string());
             json!({"unix_ns":ns.to_string(),"rfc3339":time})
         };
         json!({"basis":self.basis,"anchor_unix_ms":self.timed().then_some(self.anchor),
@@ -140,12 +143,14 @@ fn parse_time(s: &str, anchor: u64) -> Result<i128> {
             return Ok(anchor as i128 * 1_000_000 - age);
         }
     }
-    let shape = Regex::new(
-        r"(?x) ^ [0-9]{4}-[0-9]{2}-[0-9]{2} [Tt] [0-9]{2}:[0-9]{2}:[0-5][0-9]
+    static SHAPE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(
+            r"(?x) ^ [0-9]{4}-[0-9]{2}-[0-9]{2} [Tt] [0-9]{2}:[0-9]{2}:[0-5][0-9]
         (\.[0-9]{1,9})? ([Zz]|[+-]([01][0-9]|2[0-3]):[0-5][0-9]) $",
-    )
-    .unwrap();
-    if !shape.is_match(s) || s.starts_with("0000") || s.ends_with("-00:00") {
+        )
+        .unwrap()
+    });
+    if !SHAPE.is_match(s) || s.starts_with("0000") || s.ends_with("-00:00") {
         return Err(bad());
     }
     s.parse::<Timestamp>()
@@ -156,6 +161,22 @@ fn parse_time(s: &str, anchor: u64) -> Result<i128> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn extreme_dates_remain_numeric_without_invoking_an_invalid_calendar() {
+        for ns in [
+            i128::MIN,
+            i128::MAX,
+            Timestamp::MIN.as_nanosecond() - 1,
+            Timestamp::MAX.as_nanosecond() + 1,
+            parse_time("999999999999999s", 1234).unwrap(),
+        ] {
+            assert_eq!(calendar(ns), None);
+        }
+        for ts in [Timestamp::MIN, Timestamp::MAX, Timestamp::UNIX_EPOCH] {
+            assert_eq!(calendar(ts.as_nanosecond()), Some(ts));
+        }
+        assert_eq!(calendar(-1).unwrap().as_nanosecond(), -1);
+    }
     #[test]
     fn absolute_and_relative_times_are_exact_and_strict() {
         for (input, expected) in [
