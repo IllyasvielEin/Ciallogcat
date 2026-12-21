@@ -130,17 +130,11 @@ fn apply_theme(ctx: &egui::Context, choice: ThemeChoice) {
         style.spacing.item_spacing = egui::vec2(8.0, 6.0);
         style.spacing.button_padding = egui::vec2(8.0, 5.0);
         style.spacing.interact_size.y = 27.0;
-        style
-            .text_styles
-            .insert(TextStyle::Body, FontId::new(13.0, FontFamily::Proportional));
-        style.text_styles.insert(
-            TextStyle::Button,
-            FontId::new(12.5, FontFamily::Proportional),
-        );
-        style.text_styles.insert(
-            TextStyle::Monospace,
-            FontId::new(12.5, FontFamily::Monospace),
-        );
+        style.text_styles.extend([
+            (TextStyle::Body, FontId::proportional(13.0)),
+            (TextStyle::Button, FontId::proportional(12.5)),
+            (TextStyle::Monospace, FontId::monospace(12.5)),
+        ]);
     });
 }
 
@@ -155,16 +149,15 @@ fn app_font_definitions() -> egui::FontDefinitions {
 
     // Controls use egui's proportional Latin; Cascadia supplies CJK coverage.
     // Log messages, identifiers and editable query text keep the exact old chain.
-    fonts
-        .families
+    let families = &mut fonts.families;
+    families
         .entry(FontFamily::Proportional)
         .or_default()
-        .push(APP_FONT_NAME.to_owned());
-    fonts
-        .families
+        .push(APP_FONT_NAME.into());
+    families
         .entry(FontFamily::Monospace)
         .or_default()
-        .insert(0, APP_FONT_NAME.to_owned());
+        .insert(0, APP_FONT_NAME.into());
 
     font_fallback::install(&mut fonts);
     fonts
@@ -238,6 +231,7 @@ enum Action {
     Disconnect,
     Refresh,
     Follow,
+    PauseFollow,
     Clear,
     File(FileAction),
     CloseFile,
@@ -352,7 +346,21 @@ impl CiallogcatApp {
             .trim(self.cfg.memory_limit_mib * MIB, self.cfg.row_height + 6.0);
         self.live.source.facts.retention_removed(n);
     }
+    fn enabled(&self, a: Action) -> bool {
+        match a {
+            Action::Refresh => !self.live.querying,
+            Action::Toggle => self.live.requested() || self.live.available(),
+            Action::Disconnect => self.live.device.is_some(),
+            Action::Clear => !self.view.entries.is_empty() && self.files.opened.is_none(),
+            Action::File(op) => self.file_allowed(op),
+            Action::CloseFile => self.files.opened.is_some() && !self.files.busy(),
+            _ => true,
+        }
+    }
     fn action(&mut self, a: Action, ctx: &egui::Context) {
+        if !self.enabled(a) {
+            return;
+        }
         use Action::*;
         match a {
             Toggle if self.live.requested() => self.live.request(Intent::Paused),
@@ -364,22 +372,22 @@ impl CiallogcatApp {
                 }
                 self.live.refresh();
             }
+            PauseFollow => self.view.follow = false,
             Follow => {
                 self.leave_context();
                 self.view.follow = true;
                 self.view.reveal = true;
             }
             Clear => self.dialog = Some(Dialog::Clear),
-            File(op) if self.file_allowed(op) => {
+            File(op) => {
                 self.files.path.clear();
                 self.focus_input = true;
                 self.dialog = Some(Dialog::Path(op));
             }
-            CloseFile if !self.files.busy() => {
+            CloseFile => {
                 self.files.opened = None;
                 self.view.reset(LogStore::default(), true);
             }
-            File(_) | CloseFile => (),
             Settings => {
                 self.draft = self.cfg.memory_limit_mib;
                 self.dialog = Some(Dialog::Settings);
@@ -539,187 +547,121 @@ impl Drop for CiallogcatApp {
 
 impl CiallogcatApp {
     fn toolbar(&mut self, root: &mut egui::Ui) {
-        let ctx = root.ctx().clone();
         egui::Panel::top("capture")
             .exact_size(44.0)
-            .show(root, |ui| {
-                ui.horizontal_centered(|ui| {
-                    let narrow = ui.available_width() < 1060.0;
-                    if narrow {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        ui.spacing_mut().button_padding.x = 5.0;
-                    }
-                    let label = self
-                        .live
-                        .device
-                        .as_ref()
-                        .map_or_else(|| tr!("选择设备"), |s| s.clone());
-                    let mut pick = None;
-                    egui::ComboBox::from_id_salt("devices")
-                        .width(if narrow { 130.0 } else { 205.0 })
-                        .truncate()
-                        .selected_text(label)
-                        .show_ui(ui, |ui| {
-                            if self.live.devices.is_empty() {
-                                ui.label(tr!("无设备"));
-                            }
-                            for d in &self.live.devices {
-                                let selected = self.live.device.as_ref() == Some(&d.serial);
-                                if ui
-                                    .add_enabled(
-                                        d.available(),
-                                        egui::Button::selectable(selected, d.display_name()),
-                                    )
-                                    .on_hover_text(&d.serial)
-                                    .clicked()
-                                {
-                                    pick = Some(d.serial.clone());
-                                }
-                            }
-                        });
-                    if let Some(s) = pick {
-                        self.choose(s);
-                    }
-                    if ui
-                        .add_enabled(!self.live.querying, egui::Button::new(tr!("↻ 刷新")))
-                        .clicked()
-                    {
-                        self.action(Action::Refresh, &ctx);
-                    }
-                    let active = self.live.requested();
-                    if ui
-                        .add_enabled(
-                            active || self.live.available(),
-                            egui::Button::new(if active {
-                                tr!("暂停采集")
-                            } else if matches!(
-                                self.live.ctrl.status,
-                                ciallogcat::capture_controller::Status::Failed(_)
-                            ) {
-                                tr!("重试采集")
-                            } else {
-                                tr!("开始采集")
-                            }),
-                        )
-                        .clicked()
-                    {
-                        self.action(Action::Toggle, &ctx);
-                    }
-                    if ui
-                        .add_enabled(self.live.device.is_some(), egui::Button::new(tr!("断开")))
-                        .clicked()
-                    {
-                        self.action(Action::Disconnect, &ctx);
-                    }
-                    ui.menu_button(tr!("采集设置"), |ui| self.capture_menu(ui));
-                    ui.menu_button(tr!("视图"), |ui| {
-                        if ui
-                            .checkbox(&mut self.cfg.show_details, tr!("选中时显示详情"))
-                            .changed()
-                        {
-                            self.dirty();
-                        }
-                        for (label, key, a) in [
-                            ("下一个疑似崩溃 / ANR", "F8", Action::Incident),
-                            ("快捷键…", "F1", Action::Help),
-                            ("设置…", "Ctrl+,", Action::Settings),
-                        ] {
-                            if ui
-                                .add(egui::Button::new(tr!(label)).shortcut_text(key))
-                                .clicked()
-                            {
-                                self.action(a, &ctx);
-                                ui.close();
-                            }
-                        }
-                    });
-                    ui.menu_button(tr!("文件"), |ui| {
-                        for (label, key, op) in [
-                            ("打开日志…", "Ctrl+O", FileAction::Open),
-                            ("另存保留日志…", "Ctrl+Shift+S", FileAction::Save),
-                            ("导出当前筛选结果…", "", FileAction::Export),
-                        ] {
-                            if ui
-                                .add_enabled(
-                                    self.file_allowed(op),
-                                    egui::Button::new(tr!(label)).shortcut_text(key),
-                                )
-                                .clicked()
-                            {
-                                self.action(Action::File(op), &ctx);
-                                ui.close();
-                            }
-                        }
-                        if ui
-                            .add_enabled(
-                                self.files.opened.is_some() && !self.files.busy(),
-                                egui::Button::new(tr!("关闭文件")),
-                            )
-                            .clicked()
-                        {
-                            self.action(Action::CloseFile, &ctx);
-                            ui.close();
-                        }
-                        ui.label(tr!("可将原生 JSONL 日志文件拖入窗口打开。"));
-                    });
-                    ui.menu_button(tr!("筛选方案"), |ui| {
-                        let mut deleted = false;
-                        self.cfg.saved_filters.retain(|p| {
-                            ui.horizontal(|ui| {
-                                if ui.selectable_label(false, &p.name).clicked() {
-                                    self.cfg.filter = p.filter.clone();
-                                    ui.close();
-                                }
-                                let keep = !ui
-                                    .small_button("×")
-                                    .on_hover_text(tr!("删除筛选方案"))
-                                    .clicked();
-                                deleted |= !keep;
-                                keep
-                            })
-                            .inner
-                        });
-                        if deleted {
-                            self.dirty();
-                        }
-                        if ui.button(tr!("保存当前筛选…")).clicked() {
-                            self.dialog = Some(Dialog::SaveFilter);
-                            self.focus_input = true;
-                            self.preset.clear();
-                            ui.close();
-                        }
-                    });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .button(if self.view.follow {
-                                tr!("暂停跟随")
-                            } else {
-                                tr!("↓ 回到最新")
-                            })
-                            .clicked()
-                        {
-                            if self.view.follow {
-                                self.view.follow = false;
-                            } else {
-                                self.action(Action::Follow, &ctx);
-                            }
-                        }
-                        ui.separator();
-                        if ui
-                            .add_enabled(
-                                !self.view.entries.is_empty() && self.files.opened.is_none(),
-                                egui::Button::new(tr!("清空视图")),
-                            )
-                            .clicked()
-                        {
-                            self.action(Action::Clear, &ctx);
-                        }
-                    });
-                })
-            });
+            .show(root, |ui| ui.horizontal_centered(|ui| self.controls(ui)));
         egui::Panel::top("filters")
             .exact_size(44.0)
             .show(root, |ui| ui.horizontal_centered(|ui| self.filters(ui)));
+    }
+
+    fn button(&mut self, ui: &mut egui::Ui, a: Action, label: &str, shortcut: &str) {
+        let button = egui::Button::new(tr!(label)).shortcut_text(shortcut);
+        if ui.add_enabled(self.enabled(a), button).clicked() {
+            self.action(a, ui.ctx());
+            if egui::containers::menu::is_in_menu(ui) {
+                ui.close();
+            }
+        }
+    }
+
+    fn controls(&mut self, ui: &mut egui::Ui) {
+        use Action::*;
+        let narrow = ui.available_width() < 1060.0;
+        if narrow {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.spacing_mut().button_padding.x = 5.0;
+        }
+        let label = self.live.device.clone().unwrap_or_else(|| tr!("选择设备"));
+        let mut pick = None;
+        egui::ComboBox::from_id_salt("devices")
+            .width(if narrow { 130.0 } else { 205.0 })
+            .truncate()
+            .selected_text(label)
+            .show_ui(ui, |ui| {
+                if self.live.devices.is_empty() {
+                    ui.label(tr!("无设备"));
+                }
+                for d in &self.live.devices {
+                    let selected = self.live.device.as_ref() == Some(&d.serial);
+                    let button = egui::Button::selectable(selected, d.display_name());
+                    let response = ui.add_enabled(d.available(), button);
+                    if response.on_hover_text(&d.serial).clicked() {
+                        pick = Some(d.serial.clone());
+                    }
+                }
+            });
+        if let Some(s) = pick {
+            self.choose(s);
+        }
+        self.button(ui, Refresh, "↻ 刷新", "");
+        let toggle = if self.live.requested() {
+            "暂停采集"
+        } else if matches!(
+            self.live.ctrl.status,
+            ciallogcat::capture_controller::Status::Failed(_)
+        ) {
+            "重试采集"
+        } else {
+            "开始采集"
+        };
+        self.button(ui, Toggle, toggle, "");
+        self.button(ui, Disconnect, "断开", "");
+        ui.menu_button(tr!("采集设置"), |ui| self.capture_menu(ui));
+        ui.menu_button(tr!("视图"), |ui| {
+            if ui
+                .checkbox(&mut self.cfg.show_details, tr!("选中时显示详情"))
+                .changed()
+            {
+                self.dirty();
+            }
+            self.button(ui, Incident, "下一个疑似崩溃 / ANR", "F8");
+            self.button(ui, Help, "快捷键…", "F1");
+            self.button(ui, Settings, "设置…", "Ctrl+,");
+        });
+        ui.menu_button(tr!("文件"), |ui| {
+            self.button(ui, File(FileAction::Open), "打开日志…", "Ctrl+O");
+            self.button(ui, File(FileAction::Save), "另存保留日志…", "Ctrl+Shift+S");
+            self.button(ui, File(FileAction::Export), "导出当前筛选结果…", "");
+            self.button(ui, CloseFile, "关闭文件", "");
+            ui.label(tr!("可将原生 JSONL 日志文件拖入窗口打开。"));
+        });
+        ui.menu_button(tr!("筛选方案"), |ui| {
+            let mut deleted = false;
+            self.cfg.saved_filters.retain(|p| {
+                ui.horizontal(|ui| {
+                    if ui.selectable_label(false, &p.name).clicked() {
+                        self.cfg.filter = p.filter.clone();
+                        ui.close();
+                    }
+                    let keep = !ui
+                        .small_button("×")
+                        .on_hover_text(tr!("删除筛选方案"))
+                        .clicked();
+                    deleted |= !keep;
+                    keep
+                })
+                .inner
+            });
+            if deleted {
+                self.dirty();
+            }
+            if ui.button(tr!("保存当前筛选…")).clicked() {
+                self.dialog = Some(Dialog::SaveFilter);
+                self.focus_input = true;
+                self.preset.clear();
+                ui.close();
+            }
+        });
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if self.view.follow {
+                self.button(ui, PauseFollow, "暂停跟随", "");
+            } else {
+                self.button(ui, Follow, "↓ 回到最新", "");
+            }
+            ui.separator();
+            self.button(ui, Clear, "清空视图", "");
+        });
     }
     fn capture_menu(&mut self, ui: &mut egui::Ui) {
         ui.set_max_width(405.0);

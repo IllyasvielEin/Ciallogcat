@@ -43,7 +43,7 @@ impl LogColumns {
 
 /// Real focusable row widget. The first cell supplies the row y range, but
 /// its narrow horizontal clip must not limit row hit-testing or focus bounds.
-pub(super) fn row_response(
+fn row_response(
     ui: &mut egui::Ui,
     identity: egui::Id,
     table: egui::Rect,
@@ -62,7 +62,7 @@ pub(super) fn row_response(
     row.response()
 }
 
-pub(super) fn cell(
+fn cell(
     ui: &mut egui::Ui,
     row_id: egui::Id,
     row: usize,
@@ -230,115 +230,10 @@ impl CiallogcatApp {
                     }
                 })
                 .body(|body| {
-                    body.rows(self.cfg.row_height, rows.len(), |mut row| {
-                        let pos = row.index();
-                        let i = rows[pos];
-                        let selected = v.selection.contains(i);
-                        row.set_selected(selected);
-                        let e = &v.entries[i - v.base];
-                        let log = e.log_fields();
-                        let ids =
-                            log.map_or_else(String::new, |f| format!("{} / {}", f.pid, f.tid));
-                        let msg = preview(&e.message);
-                        let prefix = if log.is_none() {
-                            format!("[{}] ", e.kind.label())
-                        } else {
-                            String::new()
-                        };
-                        let fields = [
-                            log.map_or("", |f| preview(&f.time)),
-                            log.map_or("", |f| f.level.short()),
-                            &ids,
-                            log.map_or("", |f| preview(f.process_name())),
-                            log.map_or("", |f| preview(&f.tag)),
-                            msg,
-                        ];
-                        let mut response = None;
-                        for (column, text) in fields.iter().enumerate() {
-                            row.col(|ui| {
-                                if column == 0 {
-                                    response = Some(row_response(
-                                        ui,
-                                        egui::Id::new((v.epoch, i)),
-                                        rect,
-                                        clip,
-                                    ));
-                                }
-                                let id = response.as_ref().unwrap().id;
-                                cell(ui, id, pos + 1, column, text, Some(headers[column]), |ui| {
-                                    let dark = ui.visuals().dark_mode;
-                                    if column == 5 {
-                                        let hits: Vec<_> = v
-                                            .matcher
-                                            .iter()
-                                            .flat_map(|r| r.find_iter(msg))
-                                            .take(24)
-                                            .map(|m| {
-                                                m.start() + prefix.len()..m.end() + prefix.len()
-                                            })
-                                            .collect();
-                                        let text = reading_ui::detail_layout(
-                                            &format!("{prefix}{msg}"),
-                                            0,
-                                            &hits,
-                                            None,
-                                            ui.visuals().text_color(),
-                                            dark,
-                                        );
-                                        ui.add(egui::Label::new(text).truncate());
-                                    } else {
-                                        let mut t = RichText::new(*text).monospace().size(12.0);
-                                        if matches!(column, 1 | 4) && !selected {
-                                            t = t.color(e.level.color(dark));
-                                        }
-                                        ui.add(egui::Label::new(t).truncate());
-                                    }
-                                });
-                            });
+                    body.rows(self.cfg.row_height, rows.len(), |row| {
+                        if let Some(action) = v.draw_row(row, &headers, rect, clip, reveal) {
+                            request = Some(action);
                         }
-                        let r = response.unwrap() | row.response();
-                        ctx.accesskit_node_builder(r.id, |node| {
-                            node.set_role(egui::accesskit::Role::Row);
-                            node.set_label(format!("{prefix}{}", fields.join(" ")));
-                            node.set_row_index(pos + 1);
-                            node.set_selected(selected);
-                        });
-                        if reveal && v.selected == Some(i) && !ctx.text_edit_focused() {
-                            r.request_focus();
-                        }
-                        if r.has_focus() && !selected {
-                            ctx.layer_painter(r.layer_id)
-                                .with_clip_rect(clip)
-                                .rect_stroke(
-                                    r.rect,
-                                    0.0,
-                                    egui::Stroke::new(1.0, Color32::GRAY),
-                                    egui::StrokeKind::Inside,
-                                );
-                        }
-                        if r.clicked() {
-                            r.request_focus();
-                            request = Some(Request::Select(i, ctx.input(|i| i.modifiers)));
-                        }
-                        r.context_menu(|ui| {
-                            if v.context.is_none() && ui.button(tr!("查看上下文")).clicked() {
-                                request = Some(Request::Open(i));
-                            }
-                            if selected && ui.button(tr!("复制选中日志")).clicked() {
-                                request = Some(Request::Copy(None));
-                            }
-                            if ui.button(tr!("复制完整日志")).clicked() {
-                                request = Some(Request::Copy(Some(i)));
-                            }
-                            if let Some(p) = &e.process
-                                && ui.button(tr!("仅看此进程")).clicked()
-                            {
-                                request = Some(Request::Filter(p.to_string()));
-                            }
-                            if request.is_some() {
-                                ui.close();
-                            }
-                        });
                     })
                 });
             ctx.accesskit_node_builder(ui.unique_id(), |node| {
@@ -358,6 +253,127 @@ impl CiallogcatApp {
             Some(Request::Filter(name)) => self.cfg.filter.package = name,
             None => (),
         }
+    }
+}
+
+impl View {
+    fn message_layout(&self, ui: &egui::Ui, prefix: &str, msg: &str) -> LayoutJob {
+        let hits: Vec<_> = self
+            .matcher
+            .iter()
+            .flat_map(|r| r.find_iter(msg))
+            .take(24)
+            .map(|m| m.start() + prefix.len()..m.end() + prefix.len())
+            .collect();
+        let style = ui.visuals();
+        reading_ui::detail_layout(
+            &format!("{prefix}{msg}"),
+            0,
+            &hits,
+            None,
+            style.text_color(),
+            style.dark_mode,
+        )
+    }
+
+    fn draw_row(
+        &self,
+        mut row: egui_extras::TableRow<'_, '_>,
+        headers: &[egui::Id; 6],
+        rect: egui::Rect,
+        clip: egui::Rect,
+        reveal: bool,
+    ) -> Option<Request> {
+        let pos = row.index();
+        let i = self.rows()[pos];
+        let selected = self.selection.contains(i);
+        row.set_selected(selected);
+        let e = &self.entries[i - self.base];
+        let log = e.log_fields();
+        let ids = log.map_or_else(String::new, |f| format!("{} / {}", f.pid, f.tid));
+        let msg = preview(&e.message);
+        let prefix = if log.is_none() {
+            format!("[{}] ", e.kind.label())
+        } else {
+            String::new()
+        };
+        let fields = [
+            log.map_or("", |f| preview(&f.time)),
+            log.map_or("", |f| f.level.short()),
+            &ids,
+            log.map_or("", |f| preview(f.process_name())),
+            log.map_or("", |f| preview(&f.tag)),
+            msg,
+        ];
+        let mut response = None;
+        let identity = egui::Id::new((self.epoch, i));
+        for (column, text) in fields.iter().enumerate() {
+            row.col(|ui| {
+                if column == 0 {
+                    response = Some(row_response(ui, identity, rect, clip));
+                }
+                let id = response.as_ref().unwrap().id;
+                cell(ui, id, pos + 1, column, text, Some(headers[column]), |ui| {
+                    let dark = ui.visuals().dark_mode;
+                    if column == 5 {
+                        let text = self.message_layout(ui, &prefix, msg);
+                        ui.add(egui::Label::new(text).truncate());
+                    } else {
+                        let mut t = RichText::new(*text).monospace().size(12.0);
+                        if matches!(column, 1 | 4) && !selected {
+                            t = t.color(e.level.color(dark));
+                        }
+                        ui.add(egui::Label::new(t).truncate());
+                    }
+                });
+            });
+        }
+        let r = response.unwrap() | row.response();
+        let ctx = &r.ctx;
+        let mut request = None;
+        ctx.accesskit_node_builder(r.id, |node| {
+            node.set_role(egui::accesskit::Role::Row);
+            node.set_label(format!("{prefix}{}", fields.join(" ")));
+            node.set_row_index(pos + 1);
+            node.set_selected(selected);
+        });
+        if reveal && self.selected == Some(i) && !ctx.text_edit_focused() {
+            r.request_focus();
+        }
+        if r.has_focus() && !selected {
+            ctx.layer_painter(r.layer_id)
+                .with_clip_rect(clip)
+                .rect_stroke(
+                    r.rect,
+                    0.0,
+                    egui::Stroke::new(1.0, Color32::GRAY),
+                    egui::StrokeKind::Inside,
+                );
+        }
+        if r.clicked() {
+            r.request_focus();
+            request = Some(Request::Select(i, ctx.input(|i| i.modifiers)));
+        }
+        r.context_menu(|ui| {
+            if self.context.is_none() && ui.button(tr!("查看上下文")).clicked() {
+                request = Some(Request::Open(i));
+            }
+            if selected && ui.button(tr!("复制选中日志")).clicked() {
+                request = Some(Request::Copy(None));
+            }
+            if ui.button(tr!("复制完整日志")).clicked() {
+                request = Some(Request::Copy(Some(i)));
+            }
+            if let Some(p) = &e.process
+                && ui.button(tr!("仅看此进程")).clicked()
+            {
+                request = Some(Request::Filter(p.to_string()));
+            }
+            if request.is_some() {
+                ui.close();
+            }
+        });
+        request
     }
 }
 

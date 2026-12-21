@@ -185,7 +185,7 @@ impl CiallogcatApp {
         }
         if let Some(p) = e.provenance {
             let label = format!("seq #{} · segment {}", p.seq, p.segment);
-            let hint = format!("{}\\n{}", json!(p), tr!("点击复制 session_id / seq 引用"));
+            let hint = format!("{}\n{}", json!(p), tr!("点击复制 session_id / seq 引用"));
             if ui.link(label).on_hover_text(hint).clicked() {
                 let reference = json!({"identity_scope":"capture_session","session_id":p.session_id,"seq":p.seq});
                 self.view.copy.commit(ui.ctx(), reference.to_string());
