@@ -4,7 +4,7 @@ use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{
-    Arc, Condvar, Mutex, OnceLock,
+    Arc, Condvar, LazyLock, Mutex,
     atomic::{AtomicBool, Ordering},
     mpsc::SyncSender,
 };
@@ -69,31 +69,36 @@ const MAX_STDERR_EVENT_BYTES: usize = MAX_STDERR_LINE_BYTES + STDERR_TRUNCATION_
 
 #[derive(Default)]
 struct QueueBudget {
-    used: Mutex<usize>,
+    state: Mutex<Usage>,
     available: Condvar,
 }
+#[derive(Default)]
+struct Usage {
+    bytes: usize,
+    waiters: usize,
+}
 impl QueueBudget {
-    fn reserve(self: &Arc<Self>, bytes: usize) -> QueuePermit {
-        let mut used = self.used.lock().unwrap();
-        while *used + bytes > QUEUE_BYTES {
+    fn reserve(&'static self, bytes: usize) -> QueuePermit {
+        let mut used = self.state.lock().unwrap();
+        while used.bytes + bytes > QUEUE_BYTES {
+            used.waiters += 1;
             used = self.available.wait(used).unwrap();
+            used.waiters -= 1;
         }
-        *used += bytes;
-        QueuePermit {
-            budget: Arc::clone(self),
-            bytes,
-        }
+        used.bytes += bytes;
+        QueuePermit(self, bytes)
     }
 }
 
-struct QueuePermit {
-    budget: Arc<QueueBudget>,
-    bytes: usize,
-}
+struct QueuePermit(&'static QueueBudget, usize);
 impl Drop for QueuePermit {
     fn drop(&mut self) {
-        *self.budget.used.lock().unwrap() -= self.bytes;
-        self.budget.available.notify_all();
+        let Self(budget, bytes) = *self;
+        let mut used = budget.state.lock().unwrap();
+        used.bytes -= bytes;
+        if used.waiters > 0 {
+            budget.available.notify_all();
+        }
     }
 }
 
@@ -126,16 +131,15 @@ impl QueuedLogEntry {
 impl From<LogEntry> for QueuedLogEntry {
     fn from(entry: LogEntry) -> Self {
         let received_at = Instant::now();
-        static BUDGET: OnceLock<Arc<QueueBudget>> = OnceLock::new();
+        static BUDGET: LazyLock<QueueBudget> = LazyLock::new(QueueBudget::default);
         let received_unix_ms = crate::capture_facts::unix_ms();
-        let budget = Arc::clone(BUDGET.get_or_init(|| Arc::new(QueueBudget::default())));
         // The stream parser bounds lines before allocating queued entries.
         let bytes = (entry.payload_bytes() + std::mem::size_of::<LogEntry>()).min(QUEUE_BYTES);
         Self {
             entry,
             received_at,
             received_unix_ms,
-            _permit: budget.reserve(bytes),
+            _permit: BUDGET.reserve(bytes),
         }
     }
 }
@@ -276,41 +280,37 @@ fn stream(
     let stderr = child.stderr.take().unwrap();
     let stopped = Arc::new(AtomicBool::new(false));
     let handle = LogcatHandle(stopped.clone());
+    let entry_wake = wake.coalesced(Duration::from_millis(16));
+    let send = move |event| {
+        let signal = match &event {
+            LogcatEvent::Entry(_) => &entry_wake,
+            _ => &wake,
+        };
+        tx.send((session_id, event))
+            .map(|_| signal.notify())
+            .is_ok()
+    };
     let observer = sampler.map(|(adb, serial)| {
-        let (tx, wake, stop) = (tx.clone(), wake.clone(), stopped.clone());
+        let (emit, stop) = (send.clone(), stopped.clone());
         thread::spawn(move || {
-            while !stop.load(Ordering::Acquire) {
-                let sample = processes(&adb, &serial, &stop);
-                if tx
-                    .send((session_id, LogcatEvent::Processes(sample)))
-                    .is_err()
-                {
-                    break;
-                }
-                wake.notify();
+            while !stop.load(Ordering::Acquire)
+                && emit(LogcatEvent::Processes(processes(&adb, &serial, &stop)))
+            {
                 thread::park_timeout(Duration::from_millis(750));
             }
         })
     });
-    let send = move |event| {
-        let _ = tx.send((session_id, event));
-    };
     let output = send.clone();
     let errors = send.clone();
-    let entry_wake = wake.coalesced(Duration::from_millis(16));
-    let error_wake = wake.clone();
     let out = thread::spawn(move || {
         output(LogcatEvent::Started);
-        entry_wake.notify();
         read_logcat_stream(BufReader::with_capacity(65536, stdout), |row| {
             output(LogcatEvent::Entry(row.into()));
-            entry_wake.notify();
         })
     });
     let err = thread::spawn(move || {
         read_logcat_stderr(BufReader::new(stderr), |s| {
             errors(LogcatEvent::Stderr(s));
-            error_wake.notify();
         })
     });
     thread::spawn(move || {
@@ -347,7 +347,6 @@ fn stream(
             }
         }
         send(LogcatEvent::Exited { code, error });
-        wake.notify();
     });
     handle
 }
@@ -656,31 +655,26 @@ mod tests {
 
     #[test]
     fn consuming_queue_entry_releases_byte_reservation() {
-        let budget = Arc::new(QueueBudget::default());
-        *budget.used.lock().unwrap() = 123;
+        static BUDGET: LazyLock<QueueBudget> = LazyLock::new(QueueBudget::default);
         let entry = QueuedLogEntry {
             entry: LogEntry::marker("data"),
             received_at: Instant::now(),
             received_unix_ms: Some(1234),
-            _permit: QueuePermit {
-                budget: Arc::clone(&budget),
-                bytes: 123,
-            },
+            _permit: BUDGET.reserve(123),
         };
         assert_eq!(entry.received_unix_ms, Some(1234));
         let log = entry.into_inner();
-        assert_eq!(*budget.used.lock().unwrap(), 0);
+        assert_eq!(BUDGET.state.lock().unwrap().bytes, 0);
         assert_eq!(log.message.as_ref(), "data");
     }
 
     #[test]
     fn queue_byte_budget_blocks_producer_until_space_is_released() {
-        let budget = Arc::new(QueueBudget::default());
-        let full = budget.reserve(QUEUE_BYTES);
-        let producer_budget = Arc::clone(&budget);
+        static BUDGET: LazyLock<QueueBudget> = LazyLock::new(QueueBudget::default);
+        let full = BUDGET.reserve(QUEUE_BYTES);
         let (tx, rx) = std::sync::mpsc::channel();
         let producer = thread::spawn(move || {
-            let permit = producer_budget.reserve(1);
+            let permit = BUDGET.reserve(1);
             tx.send(permit).unwrap();
         });
         assert!(matches!(
@@ -689,10 +683,10 @@ mod tests {
         ));
         drop(full);
         let permit = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
-        assert_eq!(*budget.used.lock().unwrap(), 1);
+        assert_eq!(BUDGET.state.lock().unwrap().bytes, 1);
         drop(permit);
         producer.join().unwrap();
-        assert_eq!(*budget.used.lock().unwrap(), 0);
+        assert_eq!(BUDGET.state.lock().unwrap().bytes, 0);
     }
 
     #[test]
