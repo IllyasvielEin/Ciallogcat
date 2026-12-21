@@ -1,6 +1,6 @@
 //! Bounded host observations that survive view clearing and artifact selection.
 //! These are capture facts, not device events or proof of loss-free recording.
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
@@ -22,15 +22,8 @@ pub fn unix_ms() -> Option<u64> {
 pub struct CaptureFacts {
     attempt: u64,
     segment: Option<u64>,
-    started: bool,
     intentional_stop: bool,
-    resume_pending: bool,
-    attempts: u64,
-    interruptions: u64,
-    start_failures: u64,
-    resumed_pauses: u64,
-    faults: u64,
-    discarded_records: u64,
+    gaps: BTreeMap<&'static str, u64>,
     retention_removed: u64,
     cleared_records: u64,
     omitted_observations: u64,
@@ -38,30 +31,25 @@ pub struct CaptureFacts {
 }
 
 impl CaptureFacts {
-    pub fn begin_attempt(&mut self, attempt: u64, buffers: &[LogBuffer], after_seq: u64) {
-        self.begin_attempt_with_scope(
-            attempt,
-            buffers,
-            &crate::capture_scope::CaptureScope::default(),
-            after_seq,
-        );
+    fn gap(&mut self, kind: &'static str) {
+        let n = self.gaps.entry(kind).or_default();
+        *n = n.saturating_add(1);
     }
 
-    pub fn begin_attempt_with_scope(
+    pub fn begin_attempt(
         &mut self,
         attempt: u64,
         buffers: &[LogBuffer],
         scope: &crate::capture_scope::CaptureScope,
         after_seq: u64,
     ) {
+        // A graceful stop only introduces a gap if the same session resumes.
+        if self.intentional_stop && self.segment.is_some() {
+            self.gap("resumed_host_pauses");
+        }
         self.attempt = attempt;
         self.segment = None;
-        self.started = false;
         self.intentional_stop = false;
-        self.attempts = self.attempts.saturating_add(1);
-        if std::mem::take(&mut self.resume_pending) {
-            self.resumed_pauses = self.resumed_pauses.saturating_add(1);
-        }
         self.observe(
             "attempt_started",
             after_seq,
@@ -70,11 +58,7 @@ impl CaptureFacts {
     }
 
     pub fn stream_started(&mut self, segment: u64, after_seq: u64) {
-        self.started = true;
         self.segment = Some(segment);
-        if self.intentional_stop {
-            self.resume_pending = true;
-        }
         self.observe("stream_started", after_seq, json!({}));
     }
 
@@ -83,18 +67,15 @@ impl CaptureFacts {
             return;
         }
         self.intentional_stop = true;
-        // A graceful final stop alone is not a missing interval. If capture
-        // resumes in this same session, the intervening scope is unknown.
-        self.resume_pending = self.started;
         self.observe("stop_requested", after_seq, json!({"reason":reason}));
     }
 
     pub fn exited(&mut self, code: Option<i32>, diagnostic: &str, after_seq: u64) {
-        let kind = if !self.started {
-            self.start_failures = self.start_failures.saturating_add(1);
+        let kind = if self.segment.is_none() {
+            self.gap("capture_start_failures");
             "start_failed"
         } else if !self.intentional_stop {
-            self.interruptions = self.interruptions.saturating_add(1);
+            self.gap("stream_interruptions");
             "stream_interrupted"
         } else {
             "stream_stopped"
@@ -108,7 +89,7 @@ impl CaptureFacts {
     }
 
     pub fn fault(&mut self, after_seq: u64) {
-        self.faults = self.faults.saturating_add(1);
+        self.gap("host_capture_faults");
         self.observe("host_capture_fault", after_seq, json!({}));
     }
 
@@ -118,14 +99,11 @@ impl CaptureFacts {
 
     pub fn snapshot_completed(&mut self, after_seq: u64) {
         self.intentional_stop = true;
-        // Completion alone is not a gap. A later capture in this session cannot
-        // establish continuity across the interval without a device cursor.
-        self.resume_pending = self.started;
         self.observe("snapshot_completed", after_seq, json!({}));
     }
 
     pub fn record_discarded(&mut self) {
-        self.discarded_records = self.discarded_records.saturating_add(1);
+        self.gap("host_discarded_records");
     }
 
     pub fn retention_removed(&mut self, count: usize) {
@@ -145,23 +123,20 @@ impl CaptureFacts {
     }
 
     pub fn snapshot(&self, state: &str) -> CaptureStatus {
-        let mut gaps = Vec::new();
-        for (kind, count) in [
-            ("stream_interruptions", self.interruptions),
-            ("capture_start_failures", self.start_failures),
-            ("resumed_host_pauses", self.resumed_pauses),
-            ("host_capture_faults", self.faults),
-        ] {
-            if count > 0 {
-                gaps.push(json!({"kind":kind,"count":count,"loss":"unknown"}));
-            }
-        }
-        if self.discarded_records > 0 {
-            gaps.push(json!({"kind":"host_discarded_records","count":self.discarded_records}));
-        }
+        let gaps = self
+            .gaps
+            .iter()
+            .map(|(&kind, count)| {
+                let mut gap = json!({"kind":kind,"count":count});
+                if kind != "host_discarded_records" {
+                    gap["loss"] = "unknown".into();
+                }
+                gap
+            })
+            .collect();
         CaptureStatus {
             state: state.into(),
-            completeness: if gaps.is_empty() {
+            completeness: if self.gaps.is_empty() {
                 "unknown"
             } else {
                 "partial"
@@ -169,7 +144,7 @@ impl CaptureFacts {
             .into(),
             observed_unix_ms: unix_ms(),
             known_gaps: gaps,
-            attempts: self.attempts,
+            attempts: self.attempt,
             recent_observations: self.recent.iter().cloned().collect(),
             omitted_observations: self.omitted_observations,
             stop_reason: None,
@@ -195,7 +170,12 @@ mod tests {
     fn interruption_survives_bounded_history_and_view_changes() {
         let mut facts = CaptureFacts::default();
         for attempt in 1..=100 {
-            facts.begin_attempt(attempt, &LogBuffer::defaults(), attempt - 1);
+            facts.begin_attempt(
+                attempt,
+                &LogBuffer::defaults(),
+                &Default::default(),
+                attempt - 1,
+            );
             facts.stream_started(attempt, attempt - 1);
             facts.exited(Some(17), &"失".repeat(1000), attempt);
         }
@@ -214,13 +194,13 @@ mod tests {
     #[test]
     fn final_stop_is_not_an_interruption_but_resume_has_unknown_gap() {
         let mut facts = CaptureFacts::default();
-        facts.begin_attempt(1, &LogBuffer::defaults(), 0);
+        facts.begin_attempt(1, &LogBuffer::defaults(), &Default::default(), 0);
         facts.stream_started(1, 0);
         facts.stop_requested("user_pause", 10);
         facts.stop_requested("user_pause", 10);
         facts.exited(None, "host stopped", 11);
         assert!(facts.snapshot("paused").known_gaps.is_empty());
-        facts.begin_attempt(2, &[LogBuffer::Crash], 11);
+        facts.begin_attempt(2, &[LogBuffer::Crash], &Default::default(), 11);
         facts.exited(Some(1), "permission denied", 11);
         let snapshot = facts.snapshot("failed");
         assert_eq!(snapshot.completeness, "partial");
@@ -238,12 +218,12 @@ mod tests {
     #[test]
     fn started_arriving_after_stop_request_still_records_resume_gap() {
         let mut facts = CaptureFacts::default();
-        facts.begin_attempt(1, &LogBuffer::defaults(), 0);
+        facts.begin_attempt(1, &LogBuffer::defaults(), &Default::default(), 0);
         facts.stop_requested("user_pause", 0);
         facts.stream_started(1, 0);
         facts.exited(None, "stopped after draining", 2);
         assert!(facts.snapshot("paused").known_gaps.is_empty());
-        facts.begin_attempt(2, &LogBuffer::defaults(), 2);
+        facts.begin_attempt(2, &LogBuffer::defaults(), &Default::default(), 2);
         assert!(
             facts
                 .snapshot("starting")

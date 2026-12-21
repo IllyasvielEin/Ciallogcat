@@ -11,22 +11,15 @@ pub(super) struct ScopeDraft {
 impl From<&CaptureScope> for ScopeDraft {
     fn from(scope: &CaptureScope) -> Self {
         let mut draft = Self {
-            mode: 0,
+            mode: if scope.is_dump() { 2 } else { 0 },
             count: "1".into(),
             time: String::new(),
         };
-        let start = match scope {
-            CaptureScope::Follow { start } => Some(start),
-            CaptureScope::Dump { start } => {
-                draft.mode = 2;
-                start.as_ref()
-            }
-        };
-        match start {
-            Some(HistoryStart::Tail(count)) => draft.count = u32::from(*count).to_string(),
+        match scope.start() {
+            Some(HistoryStart::Tail(count)) => draft.count = count.to_string(),
             Some(HistoryStart::Since(time)) => {
                 draft.mode += 1;
-                draft.time = time.as_str().into();
+                draft.time.clone_from(time);
             }
             None => draft.mode = 4,
         }
@@ -302,7 +295,7 @@ impl Live {
             );
             return;
         };
-        source.facts.begin_attempt_with_scope(
+        source.facts.begin_attempt(
             attempt,
             &source.buffers,
             &source.scope,
@@ -558,9 +551,12 @@ mod tests {
         };
         live.owner = Some(live.source.session.id());
         let n = live.source.session.begin_attempt().unwrap();
-        live.source
-            .facts
-            .begin_attempt(n, &live.source.buffers, live.source.session.last_seq());
+        live.source.facts.begin_attempt(
+            n,
+            &live.source.buffers,
+            &live.source.scope,
+            live.source.session.last_seq(),
+        );
         live.log(id, LogcatEvent::Started, &mut h.app.view);
         id
     }
@@ -630,7 +626,7 @@ mod tests {
         assert_eq!(v.entries[1].process_name(), "com.example");
         assert_eq!(v.entries[2].process_name(), "com.example");
         assert_eq!(v.entries[3].process_name(), "com.other");
-        live.source.scope = CaptureScope::Dump { start: None };
+        live.source.scope = CaptureScope::from_inputs(true, None, None).unwrap();
         live.log(id, row("historical"), v);
         assert!(v.entries[4].process.is_none());
         live.log(id, ended(), v);

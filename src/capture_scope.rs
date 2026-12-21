@@ -1,92 +1,7 @@
 //! Validated device history requests, shared by GUI and CLI. These limits are
 //! independent of host duration, retained/output bytes and admitted records.
-use std::str::FromStr;
-
-use serde::{Deserialize, Serialize};
-
 use crate::model::LogBuffer;
-
-/// Logcat's count is a positive signed 32-bit integer, not a host record budget.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(try_from = "u32")]
-pub struct RecordCount(u32);
-
-impl TryFrom<u32> for RecordCount {
-    type Error = String;
-    fn try_from(value: u32) -> Result<Self, Self::Error> {
-        if (1..=i32::MAX as u32).contains(&value) {
-            Ok(Self(value))
-        } else {
-            Err("history count must be between 1 and 2147483647".into())
-        }
-    }
-}
-impl From<RecordCount> for u32 {
-    fn from(value: RecordCount) -> Self {
-        value.0
-    }
-}
-impl FromStr for RecordCount {
-    type Err = String;
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
-            return Err("history count must contain only ASCII digits".to_string());
-        }
-        value
-            .parse::<u32>()
-            .map_err(|_| "history count is too large".to_string())?
-            .try_into()
-    }
-}
-
-/// An exact device-time argument, never interpreted in the host timezone.
-/// Unix seconds require a decimal point so logcat cannot treat them as a count.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(try_from = "String")]
-pub struct DeviceTime(String);
-
-impl DeviceTime {
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-impl TryFrom<String> for DeviceTime {
-    type Error = String;
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        value.parse()
-    }
-}
-impl FromStr for DeviceTime {
-    type Err = String;
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        let invalid = "expected MM-DD HH:MM:SS.fraction, YYYY-MM-DD HH:MM:SS.fraction or Unix SECONDS.fraction";
-        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-        if value.len() <= 29
-            && let Some((whole, frac)) = value.split_once('.')
-            && frac.len() <= 9
-            && digits(frac)
-        {
-            if digits(whole) && whole.parse::<i64>().is_ok() {
-                return Ok(Self(value.to_owned()));
-            }
-            // Use a leap year to admit Feb 29 for yearless logcat timestamps.
-            let full = if whole.len() == 14 {
-                format!("2000-{whole}")
-            } else {
-                whole.to_owned()
-            };
-            if full.len() == 19
-                && full.as_bytes()[10] == b' '
-                && !full.starts_with("0000")
-                && full.parse::<jiff::civil::DateTime>().is_ok()
-                && !full.ends_with(":60")
-            {
-                return Ok(Self(value.to_owned()));
-            }
-        }
-        Err(invalid.into())
-    }
-}
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(
@@ -96,63 +11,121 @@ impl FromStr for DeviceTime {
     deny_unknown_fields
 )]
 pub enum HistoryStart {
-    Tail(RecordCount),
-    Since(DeviceTime),
+    Tail(u32),
+    Since(String),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
-pub enum CaptureScope {
+enum Scope {
     Follow { start: HistoryStart },
     Dump { start: Option<HistoryStart> },
 }
 
-impl Default for CaptureScope {
-    fn default() -> Self {
-        Self::Follow {
-            start: HistoryStart::Tail(RecordCount(1)),
+/// Apply the same validation to the CLI, persisted GUI settings and documents.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "Scope")]
+pub struct CaptureScope(Scope);
+
+impl TryFrom<Scope> for CaptureScope {
+    type Error = String;
+    fn try_from(scope: Scope) -> Result<Self, String> {
+        let scope = Self(scope);
+        match scope.start() {
+            Some(HistoryStart::Tail(n)) if !(1..=i32::MAX as u32).contains(n) => {
+                Err("history count must be between 1 and 2147483647".into())
+            }
+            Some(HistoryStart::Since(s)) if !device_time(s) => {
+                Err("expected MM-DD HH:MM:SS.fraction, YYYY-MM-DD HH:MM:SS.fraction or Unix SECONDS.fraction".into())
+            }
+            _ => Ok(scope),
         }
     }
 }
+
+/// Preserve device time verbatim. The fraction distinguishes Unix seconds
+/// from a record count. Use a leap year for yearless Feb 29.
+fn device_time(s: &str) -> bool {
+    let Some((base, frac)) = s.split_once('.') else {
+        return false;
+    };
+    let digits = |v: &str| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit());
+    if s.len() > 29 || frac.len() > 9 || !digits(frac) {
+        return false;
+    }
+    if digits(base) {
+        return base.parse::<i64>().is_ok();
+    }
+    let full = if base.len() == 14 {
+        format!("2000-{base}")
+    } else {
+        base.to_owned()
+    };
+    full.len() == 19
+        && full.as_bytes()[10] == b' '
+        && !full.starts_with("0000")
+        && !full.ends_with(":60")
+        && full.parse::<jiff::civil::DateTime>().is_ok()
+}
+
+impl Default for CaptureScope {
+    fn default() -> Self {
+        Self(Scope::Follow {
+            start: HistoryStart::Tail(1),
+        })
+    }
+}
+
 impl CaptureScope {
     pub fn from_inputs(
         dump: bool,
         tail: Option<&str>,
         since: Option<&str>,
     ) -> Result<Self, String> {
+        use HistoryStart::*;
         let start = match (tail, since) {
             (Some(_), Some(_)) => {
-                return Err("history count and time are mutually exclusive".to_string());
+                return Err("history count and time are mutually exclusive".into());
             }
-            (Some(n), None) => Some(HistoryStart::Tail(n.parse()?)),
-            (None, Some(t)) => Some(HistoryStart::Since(t.parse()?)),
-            (None, None) => None,
+            (Some(n), _) => {
+                let count = n
+                    .parse()
+                    .ok()
+                    .filter(|_| !n.starts_with('+'))
+                    .ok_or("invalid history count")?;
+                Some(Tail(count))
+            }
+            (_, Some(t)) => Some(Since(t.to_owned())),
+            _ => None,
         };
-        Ok(if dump {
-            Self::Dump { start }
+        if dump {
+            Scope::Dump { start }.try_into()
         } else {
-            Self::Follow {
-                start: start.unwrap_or(HistoryStart::Tail(RecordCount(1))),
+            Scope::Follow {
+                start: start.unwrap_or(Tail(1)),
             }
-        })
+            .try_into()
+        }
     }
 
     pub fn is_dump(&self) -> bool {
-        matches!(self, Self::Dump { .. })
+        matches!(self.0, Scope::Dump { .. })
     }
 
-    /// Separate argv words. Shell callers must still quote each word.
+    pub fn start(&self) -> Option<&HistoryStart> {
+        match &self.0 {
+            Scope::Follow { start } => Some(start),
+            Scope::Dump { start } => start.as_ref(),
+        }
+    }
+
     pub fn logcat_args(&self) -> Vec<String> {
-        let (flag, start) = match self {
-            Self::Follow { start } => ("-T", start),
-            Self::Dump { start: Some(start) } => ("-t", start),
-            Self::Dump { start: None } => return vec!["-d".into()],
+        let value = match self.start() {
+            Some(HistoryStart::Tail(n)) => n.to_string(),
+            Some(HistoryStart::Since(s)) => s.clone(),
+            None => return vec!["-d".into()],
         };
-        let value = match start {
-            HistoryStart::Tail(count) => count.0.to_string(),
-            HistoryStart::Since(time) => time.0.clone(),
-        };
-        vec![flag.into(), value]
+        vec![if self.is_dump() { "-t" } else { "-T" }.into(), value]
     }
 }
 
@@ -189,7 +162,12 @@ mod tests {
             "02-29 23:59:59.9",
             "2000-02-29 00:00:00.000",
         ] {
-            assert_eq!(value.parse::<DeviceTime>().unwrap().as_str(), value);
+            assert_eq!(
+                CaptureScope::from_inputs(false, None, Some(value))
+                    .unwrap()
+                    .logcat_args()[1],
+                value
+            );
         }
         for value in [
             "1792742400",
@@ -215,16 +193,25 @@ mod tests {
             "１.0",
             " 1.0",
         ] {
-            assert!(value.parse::<DeviceTime>().is_err(), "{value:?}");
+            assert!(
+                CaptureScope::from_inputs(false, None, Some(value)).is_err(),
+                "{value:?}"
+            );
         }
     }
 
     #[test]
     fn deserialization_cannot_bypass_validated_values() {
         for value in ["0", "2147483648", "4294967296", "-1", "1.0", "\"1\""] {
-            assert!(serde_json::from_str::<RecordCount>(value).is_err());
+            let data = format!(r#"{{"mode":"follow","start":{{"kind":"tail","value":{value}}}}}"#);
+            assert!(serde_json::from_str::<CaptureScope>(&data).is_err());
         }
-        assert!(serde_json::from_str::<DeviceTime>("\"1;id\"").is_err());
+        assert!(
+            serde_json::from_str::<CaptureScope>(
+                r#"{"mode":"follow","start":{"kind":"since","value":"1;id"}}"#
+            )
+            .is_err()
+        );
         assert!(
             serde_json::from_str::<CaptureScope>(
                 r#"{"mode":"dump","start":{"kind":"since","value":"1000"}}"#
@@ -232,7 +219,10 @@ mod tests {
             .is_err()
         );
         for value in ["+1", "-1", "1 ", "", "０", "0", "2147483648"] {
-            assert!(value.parse::<RecordCount>().is_err(), "{value}");
+            assert!(
+                CaptureScope::from_inputs(false, Some(value), None).is_err(),
+                "{value}"
+            );
         }
     }
 
