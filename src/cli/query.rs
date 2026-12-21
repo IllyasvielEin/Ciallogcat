@@ -132,6 +132,7 @@ fn get(mut src: Source, seq: u64, mut a: Args) -> Result<()> {
     a.done()?;
     let (_, _, entry) = src.find(seq)?;
     if view == "decoded" {
+        src.line.clear();
         document::encode_record(&mut src.line, &src.header, &entry)?;
     }
     let raw = std::str::from_utf8(&src.line)

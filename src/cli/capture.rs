@@ -214,7 +214,6 @@ fn run(config: Config, status: &mut Status, sink: Box<dyn Write + Send>) -> Resu
     document::encode(&mut batch.data, &header)?;
     let mut bytes = batch.data.len() as u64;
     let mut summary = Summary::default();
-    let mut line = Vec::new();
     let progress = Arc::new(Mutex::new(Progress::default()));
     let (tx, rx) = mpsc::sync_channel(3);
     let (done, writer) = mpsc::channel();
@@ -352,14 +351,17 @@ fn run(config: Config, status: &mut Status, sink: Box<dyn Write + Send>) -> Resu
                 }
                 let (mut e, ms) = queued.attributed(&mut names, &config.scope);
                 e.provenance = session.next_record(ms);
-                let seq = match document::encode_record(&mut line, &header, &e) {
+                let start = batch.data.len();
+                let seq = match document::encode_record(&mut batch.data, &header, &e) {
                     Ok(seq) => seq,
                     Err(e) => {
                         failure = Some(error("record_error", e, 5));
                         continue;
                     }
                 };
-                if bytes + line.len() as u64 + 4096 > config.max_bytes {
+                let len = (batch.data.len() - start) as u64;
+                if bytes + len + 4096 > config.max_bytes {
+                    batch.data.truncate(start);
                     status.omitted_by_limit = true;
                     status.reason.get_or_insert("max_bytes".into());
                     status.discarded_entries += 1;
@@ -367,8 +369,7 @@ fn run(config: Config, status: &mut Status, sink: Box<dyn Write + Send>) -> Resu
                     if live {
                         batch.rows.push((bytes, e));
                     }
-                    bytes += line.len() as u64;
-                    batch.data.extend_from_slice(&line);
+                    bytes += len;
                     summary.push(seq)?;
                     if summary.count == config.max_entries {
                         status.omitted_by_limit = true;
@@ -436,11 +437,12 @@ fn run(config: Config, status: &mut Status, sink: Box<dyn Write + Send>) -> Resu
         stop_reason: status.reason.clone(),
         ..Default::default()
     };
-    document::encode(&mut line, &summary.finish(&header, capture))?;
-    if line.len() > 4096 {
+    let start = batch.data.len();
+    document::encode(&mut batch.data, &summary.finish(&header, capture))?;
+    let footer_len = batch.data.len() - start;
+    if footer_len > 4096 {
         return Err(error("record_error", "footer reserve exceeded", 5));
     }
-    batch.data.extend_from_slice(&line);
     batch.summary = summary;
     batch.publish = true;
     let until = Instant::now() + Duration::from_secs(2);
@@ -456,7 +458,7 @@ fn run(config: Config, status: &mut Status, sink: Box<dyn Write + Send>) -> Resu
     }
     drop(tx);
     let written = match writer.recv_timeout(Duration::from_secs(2)) {
-        Ok(Ok(())) => progress.lock().unwrap().bytes == bytes + line.len() as u64,
+        Ok(Ok(())) => progress.lock().unwrap().bytes == bytes + footer_len as u64,
         Ok(Err(e)) => {
             failure = Some(error("output_error", e, 5));
             false

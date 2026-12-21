@@ -167,7 +167,11 @@ fn cancellation_size_budget_and_short_writes_cannot_publish_success() {
     );
     buf.push(b'\n');
     assert!(read_line(&mut buf.as_slice(), &mut Vec::new()).is_err());
-    assert!(encode(&mut Vec::new(), &"x".repeat(buf.len())).is_err());
+    let mut batch = Vec::new();
+    encode(&mut batch, &1).unwrap();
+    encode(&mut batch, &2).unwrap();
+    assert!(encode(&mut batch, &"x".repeat(buf.len())).is_err());
+    assert_eq!(batch, b"1\n2\n");
 }
 #[test]
 fn summary_commit_is_separate_from_row_encoding() {

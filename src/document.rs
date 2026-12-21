@@ -198,38 +198,38 @@ impl ArtifactEnd {
 }
 
 #[derive(Serialize, Deserialize)]
-struct DeviceTime {
-    text: Arc<str>,
+struct DeviceTime<T> {
+    text: T,
 }
 #[derive(Serialize, Deserialize)]
-struct Process {
-    name: Arc<str>,
+struct Process<T> {
+    name: T,
     source: Option<ProcessSource>,
 }
 
 /// One typed decode, without a second envelope parse or an untyped JSON tree.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Record {
+struct Record<T> {
     schema_version: u8,
     #[serde(rename = "type")]
     kind: LogEntryKind,
     seq: u64,
     provenance: RecordIdentity,
     text_loss: Option<TextLoss>,
-    device_time: Option<DeviceTime>,
+    device_time: Option<DeviceTime<T>>,
     pid: Option<u32>,
     tid: Option<u32>,
     level: Option<char>,
-    tag: Option<Arc<str>>,
-    message: Arc<str>,
+    tag: Option<T>,
+    message: T,
     #[serde(skip_serializing_if = "Option::is_none")]
-    process: Option<Process>,
+    process: Option<Process<T>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    event_kind: Option<String>,
+    event_kind: Option<T>,
 }
 
-impl Record {
+impl<T: AsRef<str>> Record<T> {
     fn validate(&self, h: &DocumentHeader) -> io::Result<()> {
         let p = self.provenance;
         let log = self.kind == LogEntryKind::Log;
@@ -240,7 +240,10 @@ impl Record {
             || p.segment == 0
             || p.attempt < p.segment
             || self.event_kind.is_some() != (self.kind == LogEntryKind::Marker)
-            || self.event_kind.as_ref().is_some_and(String::is_empty)
+            || self
+                .event_kind
+                .as_ref()
+                .is_some_and(|s| s.as_ref().is_empty())
             || [
                 self.pid.is_some(),
                 self.tid.is_some(),
@@ -259,7 +262,7 @@ impl Record {
 }
 
 pub fn decode_record(line: &[u8], h: &DocumentHeader) -> io::Result<LogEntry> {
-    let r: Record = serde_json::from_slice(line)?;
+    let r: Record<Arc<str>> = serde_json::from_slice(line)?;
     r.validate(h)?;
     let mut e = match r.kind {
         LogEntryKind::Log => LogEntry::new(
@@ -292,29 +295,35 @@ pub fn encode_record(line: &mut Vec<u8>, h: &DocumentHeader, e: &LogEntry) -> io
         provenance: p,
         text_loss: e.text_loss,
         device_time: log.then(|| DeviceTime {
-            text: e.time.clone(),
+            text: e.time.as_ref(),
         }),
         pid: log.then_some(e.pid),
         tid: log.then_some(e.tid),
         level: log.then(|| e.level.short().as_bytes()[0] as char),
-        tag: log.then(|| e.tag.clone()),
-        message: e.message.clone(),
-        process: e.process.clone().map(|name| Process {
+        tag: log.then_some(e.tag.as_ref()),
+        message: e.message.as_ref(),
+        process: e.process.as_deref().map(|name| Process {
             name,
             source: e.process_source,
         }),
-        event_kind: (e.kind == LogEntryKind::Marker).then(|| "logcat_marker".into()),
+        event_kind: (e.kind == LogEntryKind::Marker).then_some("logcat_marker"),
     };
     r.validate(h)?;
     encode(line, &r)?;
     Ok(p.seq)
 }
 
+/// Append one complete JSONL line. A failed record must leave the rest of
+/// the batch intact and may never be included in the published byte count.
 pub fn encode(buf: &mut Vec<u8>, value: &impl Serialize) -> io::Result<()> {
-    buf.clear();
-    serde_json::to_writer(&mut *buf, value)?;
+    let start = buf.len();
+    if let Err(e) = serde_json::to_writer(&mut *buf, value) {
+        buf.truncate(start);
+        return Err(e.into());
+    }
     buf.push(b'\n');
-    if buf.len() as u64 > MAX_RECORD_BYTES {
+    if (buf.len() - start) as u64 > MAX_RECORD_BYTES {
+        buf.truncate(start);
         return Err(invalid("line exceeds 8 MiB"));
     }
     Ok(())
@@ -406,12 +415,14 @@ pub fn write_snapshot(
         if selection.is_some_and(|spec| !filter::entry_matches(entry, spec, matcher.as_ref())) {
             continue;
         }
+        line.clear();
         summary.push(encode_record(&mut line, &doc.header, entry)?)?;
         writer.write_all(&line)?;
     }
     let mut end = summary.finish(&doc.header, doc.end.capture);
     end.scope = doc.end.scope;
     end.validate(&doc.header)?;
+    line.clear();
     encode(&mut line, &end)?;
     check_cancel(cancel)?;
     writer.write_all(&line)?;
