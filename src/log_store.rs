@@ -122,26 +122,34 @@ impl LogStore {
         self.chunks.iter().flat_map(|chunk| chunk.entries.iter())
     }
 
-    fn drop_front_chunk(&mut self) -> usize {
-        let chunk = self.chunks.pop_front().unwrap();
-        let removed = chunk.entries.len();
-        self.bytes -= CHUNK_BYTES + chunk.payload_bytes;
-        self.unresolved -= chunk.unresolved;
-        self.len -= removed;
-        self.offset = 0;
-        // In particular, never make_mut a chunk that is about to be discarded.
-        removed
+    pub fn drain_front(&mut self, count: usize) {
+        assert!(count <= self.len);
+        self.trim(self.len - count, usize::MAX);
     }
 
-    pub fn drain_front(&mut self, mut count: usize) {
-        assert!(count <= self.len);
-        while count > 0 {
-            if count >= self.chunks.front().unwrap().entries.len() {
-                count -= self.drop_front_chunk();
+    pub fn trim_to_bytes(&mut self, target: usize) -> usize {
+        self.trim(usize::MAX, target)
+    }
+
+    fn trim(&mut self, rows: usize, bytes: usize) -> usize {
+        let before = self.len;
+        while self.len > rows || self.bytes > bytes {
+            let front = self.chunks.front_mut().unwrap();
+            let n = front.entries.len();
+            // Drop a whole shared chunk if even its newest row wouldn't fit.
+            let last = front.entries.back().unwrap().payload_bytes();
+            if self.len - n >= rows || self.bytes - front.payload_bytes + last > bytes {
+                self.bytes -= CHUNK_BYTES + front.payload_bytes;
+                self.unresolved -= front.unresolved;
+                self.len -= n;
+                self.offset = 0;
+                self.chunks.pop_front();
                 continue;
             }
-            let chunk = Arc::make_mut(self.chunks.front_mut().unwrap());
-            for _ in 0..count {
+
+            // Only the final boundary chunk can require copy-on-write.
+            let chunk = Arc::make_mut(front);
+            while self.len > rows || self.bytes > bytes {
                 let entry = chunk.entries.pop_front().unwrap();
                 let payload = entry.payload_bytes();
                 let unresolved = usize::from(entry.is_unresolved_process());
@@ -149,36 +157,13 @@ impl LogStore {
                 chunk.unresolved -= unresolved;
                 self.bytes -= payload;
                 self.unresolved -= unresolved;
+                self.len -= 1;
+                self.offset += 1;
             }
-            self.offset += count;
             let old = chunk
                 .incidents
                 .partition_point(|&i| usize::from(i) < self.offset);
             chunk.incidents.drain(..old);
-            self.len -= count;
-            break;
-        }
-    }
-
-    pub fn trim_to_bytes(&mut self, target: usize) -> usize {
-        let before = self.len;
-        while self.bytes > target && !self.is_empty() {
-            let front = self.chunks.front().unwrap();
-            if self.bytes - (CHUNK_BYTES + front.payload_bytes) >= target {
-                self.drop_front_chunk();
-            } else {
-                // Only the final boundary chunk can require copy-on-write.
-                let mut count = 0;
-                let mut remaining = self.bytes;
-                for entry in &front.entries {
-                    count += 1;
-                    remaining -= entry.payload_bytes();
-                    if remaining <= target {
-                        break;
-                    }
-                }
-                self.drain_front(count);
-            }
         }
         before - self.len
     }
@@ -356,6 +341,20 @@ mod tests {
         assert_eq!(store[0].message.as_ref(), "new");
         assert_eq!(store.len(), 1);
     }
+    #[test]
+    fn a_single_surviving_row_still_needs_the_chunk_allocation() {
+        let mut store = LogStore::default();
+        store.push(LogEntry::marker("old"));
+        store.push(LogEntry::marker("last"));
+        let minimum = CHUNK_BYTES + store[1].payload_bytes();
+        let mut smaller = store.clone();
+        assert_eq!(smaller.trim_to_bytes(minimum - 1), 2);
+        assert_eq!(smaller.memory_bytes(), 0);
+        assert_eq!(store.trim_to_bytes(minimum), 1);
+        assert_eq!(store.memory_bytes(), minimum);
+        assert_eq!(store[0].message.as_ref(), "last");
+    }
+
     #[test]
     fn trimming_shared_whole_chunks_never_clones_discarded_rows() {
         let mut store = LogStore::default();
