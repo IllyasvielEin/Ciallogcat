@@ -12,22 +12,18 @@ impl CiallogcatApp {
         if std::mem::take(&mut self.focus_input) {
             field.request_focus();
         }
-        valid
-            && (ui.button(tr!(ok)).clicked()
-                || field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+        apply(ui, valid, ok)
+            || valid && field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
     }
 
     pub fn dialogs(&mut self, ctx: &egui::Context) {
         let Some(dialog) = self.dialog else { return };
         let modal = egui::Modal::new(egui::Id::new("app_dialog")).show(ctx, |ui| {
             ui.set_width(ctx.content_rect().width().min(600.0) - 32.0);
-            let mut cancel = tr!("取消");
+            use Dialog::*;
             match dialog {
-                Dialog::Settings => {
-                    self.settings(ui);
-                    cancel = tr!("关闭");
-                }
-                Dialog::Help => {
+                Settings => self.settings(ui),
+                Help => {
                     ui.heading(tr!("键盘快捷键"));
                     egui::Grid::new("shortcuts")
                         .striped(true)
@@ -40,16 +36,12 @@ impl CiallogcatApp {
                             }
                         });
                     ui.label(tr!("输入框聚焦时，方向键与快捷键优先用于编辑。"));
-                    cancel = tr!("关闭");
                     if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F1)) {
                         self.dialog = None;
                     }
                 }
-                Dialog::Diagnostics => {
-                    self.diagnostics_ui(ui);
-                    cancel = tr!("关闭");
-                }
-                Dialog::Clear => {
+                Diagnostics => self.diagnostics_ui(ui),
+                Clear => {
                     ui.heading(tr!("清空本地保留日志？"));
                     ui.label(if let Some(serial) = &self.switching {
                         tr!("切换到 %{serial} 会清空当前本地保留日志。", serial = serial)
@@ -66,7 +58,7 @@ impl CiallogcatApp {
                         self.dialog = None;
                     }
                 }
-                Dialog::SaveFilter => {
+                SaveFilter => {
                     ui.heading(tr!("保存筛选方案"));
                     let edit = ui.add(
                         egui::TextEdit::singleline(&mut self.preset)
@@ -83,10 +75,14 @@ impl CiallogcatApp {
                         self.dialog = None;
                     }
                 }
-                Dialog::Path(op) => self.file_modal(ui, op),
-                Dialog::Replace => self.replace_modal(ui),
+                Path(op) => self.file_modal(ui, op),
+                Replace => self.replace_modal(ui),
             }
-            if ui.button(cancel).clicked() {
+            let cancel = match dialog {
+                Settings | Diagnostics | Help => "关闭",
+                _ => "取消",
+            };
+            if ui.button(tr!(cancel)).clicked() {
                 ui.close();
             }
         });
@@ -172,7 +168,7 @@ impl CiallogcatApp {
                 );
                 ui.label(tr!("仅估算保留日志；不含快照、队列、剪贴板及进程总内存。"));
                 let used = self.view.entries.memory_bytes();
-                ui.label(tr!("当前保留 ≈ %{used} MiB",used=used as f64/MIB as f64 : {:.1}));
+                ui.label(tr!("当前保留 ≈ %{used} MiB", used = used as f64 / MIB as f64 : {:.1}));
                 if used > self.draft * MIB {
                     let warning = if self.files.opened.is_some() {
                         tr!("当前文件超出此预算；请先关闭文件。离线文件不会被静默裁剪。")
@@ -182,13 +178,7 @@ impl CiallogcatApp {
                     ui.colored_label(ui.visuals().warn_fg_color, warning);
                 }
                 ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(
-                            self.draft != self.cfg.memory_limit_mib,
-                            egui::Button::new(tr!("应用预算")),
-                        )
-                        .clicked()
-                    {
+                    if apply(ui, self.draft != self.cfg.memory_limit_mib, "应用预算") {
                         self.apply_budget();
                     }
                     if ui.button(tr!("取消修改")).clicked() {

@@ -27,8 +27,6 @@ use std::{
 };
 rust_i18n::i18n!("locales");
 
-mod level_color;
-use level_color::LevelColor;
 mod capture_ui;
 mod config;
 mod copy;
@@ -37,6 +35,7 @@ mod file_ui;
 mod font_fallback;
 mod history;
 mod i18n;
+mod level_color;
 mod log_table_ui;
 #[cfg(test)]
 mod performance;
@@ -537,6 +536,11 @@ impl Drop for CiallogcatApp {
     }
 }
 
+fn apply(ui: &mut egui::Ui, enabled: bool, label: &str) -> bool {
+    ui.add_enabled(enabled, egui::Button::new(tr!(label)))
+        .clicked()
+}
+
 /// A removable menu item. Return whether to retain it after this frame.
 fn choice(ui: &mut egui::Ui, name: &str, active: bool, hint: &str, pick: impl FnOnce()) -> bool {
     ui.horizontal(|ui| {
@@ -688,15 +692,10 @@ impl CiallogcatApp {
                 }
             }
         });
-        self.live.draft.ui(ui);
+        let scope = self.live.draft.ui(ui);
         ui.label(tr!("影响后续采集；已有日志保留"));
-        if let Ok(scope) = self.live.draft.parse()
-            && ui
-                .add_enabled(
-                    !self.live.buffers.is_empty(),
-                    egui::Button::new(tr!("应用")),
-                )
-                .clicked()
+        if let Some(scope) = scope
+            && apply(ui, !self.live.buffers.is_empty(), "应用")
         {
             self.cfg.capture_scope = scope;
             LogBuffer::normalize(&mut self.live.buffers);
@@ -796,7 +795,7 @@ impl CiallogcatApp {
             },
         );
         for level in Level::ALL {
-            let color = level.color(ui.visuals().dark_mode);
+            let color = level_color::color(level, ui.visuals().dark_mode);
             let label = tr!("%{level} 及以上", level = format!("{level:?}"));
             let r = ui
                 .add_sized(

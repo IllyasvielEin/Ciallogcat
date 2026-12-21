@@ -36,7 +36,7 @@ impl ScopeDraft {
         )
     }
 
-    pub fn ui(&mut self, ui: &mut egui::Ui) {
+    pub fn ui(&mut self, ui: &mut egui::Ui) -> Option<CaptureScope> {
         const MODES: [&str; 5] = [
             "最近 N 条后持续采集（-T）",
             "指定时间后持续采集（-T）",
@@ -79,9 +79,11 @@ impl ScopeDraft {
                 "任一预算先到即停止，已有日志保留；设备历史可能已被淘汰。"
             ));
         }
-        if let Err(error) = self.parse() {
-            ui.colored_label(Color32::from_rgb(220, 135, 64), error);
-        }
+        self.parse()
+            .inspect_err(|e| {
+                ui.colored_label(Color32::from_rgb(220, 135, 64), e);
+            })
+            .ok()
     }
 }
 

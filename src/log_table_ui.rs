@@ -314,7 +314,7 @@ impl View {
                     } else {
                         let mut t = RichText::new(*text).monospace().size(12.0);
                         if matches!(column, 1 | 4) && !selected {
-                            t = t.color(e.level.color(dark));
+                            t = t.color(level_color::color(e.level, dark));
                         }
                         ui.add(egui::Label::new(t).truncate());
                     }
