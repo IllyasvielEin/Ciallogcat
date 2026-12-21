@@ -1,828 +1,555 @@
-//! Bounded native documents. Reconnects share one identity and one total budget.
+//! Single producer and a bounded batch writer. The published fence advances
+//! only after complete JSONL rows and their live index have been flushed.
+use super::session_management::{Position, Status, read};
 use super::*;
-use ciallogcat::adb::LogcatEvent;
-use ciallogcat::capture_controller::{
-    Command as Action, Controller, Intent, Status as Phase, Target,
+use ciallogcat::{
+    WakeSignal,
+    adb::{BackendEvent, LogcatEvent},
+    capture_controller::{Command as Action, Controller, Intent, Status as Phase, Target},
+    document::{CaptureStatus, DocumentHeader, Summary},
+    model::LogEntry,
+    process_names::ProcessNames,
+    session::Session,
 };
-use ciallogcat::document::{CaptureStatus, DocumentHeader, StreamEncoder};
-use ciallogcat::session::Session;
-use std::sync::mpsc::TrySendError;
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    process::{Command, Stdio},
+    sync::{Mutex, mpsc},
+    thread,
 };
 
-// Header/footer count toward the file budget. Reserve enough for our fixed,
-// aggregate footer (never unbounded stderr or a list of every reconnect).
-const FOOTER_RESERVE: u64 = 4096;
-const FOOTER_DIAGNOSTIC_JSON_BYTES: usize = 1024;
-const STOP_ADMISSION_WINDOW: Duration = Duration::from_secs(1);
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Confirmation {
-    Confirmed,
-    Unconfirmed,
+pub(super) struct Config {
+    pub adb: PathBuf,
+    pub serial: String,
+    pub buffers: Vec<LogBuffer>,
+    pub scope: CaptureScope,
+    pub duration_secs: u64,
+    pub max_entries: u64,
+    pub max_bytes: u64,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum DrainResult {
-    Completed,
-    Deadline,
-    Budget,
-    Failed,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-pub(super) struct Shutdown {
-    trigger: String,
-    cleanup: Confirmation,
-    footer_write: Confirmation,
-    drain: DrainResult,
-}
-
-struct StopState {
-    trigger: String,
-    admission_until: Option<Instant>,
-    deadline: Instant,
-    result: DrainResult,
-}
-
-impl StopState {
-    fn new(trigger: &str, now: Instant) -> Self {
-        Self {
-            trigger: trigger.into(),
-            admission_until: matches!(trigger, "interrupted" | "stopped" | "duration_limit")
-                .then_some(now + STOP_ADMISSION_WINDOW),
-            deadline: now + Duration::from_secs(5),
-            result: match trigger {
-                "failed" => DrainResult::Failed,
-                "max_entries" | "max_bytes" => DrainResult::Budget,
-                _ => DrainResult::Completed,
-            },
+pub(super) fn execute(cmd: &str, mut a: Args, config: Config) -> Result<()> {
+    let mut dir = PathBuf::new();
+    let sink: Box<dyn Write + Send> = match cmd {
+        "start" => return start(a),
+        "__worker" => {
+            dir = PathBuf::from(a.required("session-dir")?);
+            a.done()?;
+            if !dir.symlink_metadata()?.is_dir() {
+                return Err(invalid("invalid directory"));
+            }
+            Box::new(new_file(&dir.join("logs.jsonl"))?)
         }
-    }
-
-    fn admit(&mut self, now: Instant, failed: bool, at_limit: bool) -> bool {
-        let result = if failed {
-            Some(DrainResult::Failed)
-        } else if at_limit {
-            Some(DrainResult::Budget)
-        } else if self.admission_until.is_some_and(|end| now >= end) {
-            Some(DrainResult::Deadline)
-        } else {
-            None
-        };
-        if let Some(result) = result {
-            self.result = self.result.max(result);
-            self.admission_until = None;
-        }
-        self.admission_until.is_some()
-    }
-
-    fn finish(
-        mut self,
-        cleanup_confirmed: bool,
-        footer_enqueued: bool,
-        writer_confirmed: bool,
-        failed: bool,
-        at_limit: bool,
-    ) -> Shutdown {
-        // Waiting for the footer must not extend or retroactively expire the
-        // admission phase. Only new failures/limits can worsen its result here.
-        if failed {
-            self.result = DrainResult::Failed;
-        } else if at_limit {
-            self.result = self.result.max(DrainResult::Budget);
-        }
-        Shutdown {
-            trigger: self.trigger,
-            cleanup: if cleanup_confirmed {
-                Confirmation::Confirmed
+        _ => {
+            let path = a.take("output").unwrap_or_else(|| "-".into());
+            a.done()?;
+            if path == "-" {
+                Box::new(io::stdout())
             } else {
-                Confirmation::Unconfirmed
-            },
-            footer_write: if footer_enqueued && writer_confirmed {
-                Confirmation::Confirmed
-            } else {
-                Confirmation::Unconfirmed
-            },
-            drain: self.result,
+                Box::new(new_file(Path::new(&path))?)
+            }
         }
+    };
+    let mut status = Status {
+        session_dir: dir,
+        kind: "status".into(),
+        state: "starting".into(),
+        record_schema_version: document::SCHEMA_VERSION,
+        capture_completeness: "unknown".into(),
+        worker_pid: std::process::id(),
+        ..Default::default()
+    };
+    let result = run(config, &mut status, sink);
+    if let Err(e) = &result {
+        status.error = Some(e.message.clone());
+        if e.exit != 130 {
+            status.state = "failed".into();
+        }
+    }
+    status.publish()?;
+    if cmd == "capture" {
+        writeln!(io::stderr(), "{}", serde_json::to_string(&status)?)?;
+    }
+    result
+}
+
+fn start(mut a: Args) -> Result<()> {
+    let specified = a.take("session-dir");
+    a.done()?;
+    let mut cmd = Command::new(std::env::current_exe()?);
+    cmd.arg("__worker").args(std::env::args_os().skip(2));
+    let dir = if let Some(path) = specified {
+        #[cfg(unix)]
+        let result = {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new().mode(0o700).create(&path)
+        };
+        #[cfg(not(unix))]
+        let result = fs::create_dir(&path);
+        result.map_err(|e| {
+            if e.kind() == io::ErrorKind::AlreadyExists {
+                error("session_exists", e, 3)
+            } else {
+                e.into()
+            }
+        })?;
+        std::path::absolute(path)?
+    } else {
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("ciallogcat-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(fs::Permissions::from_mode(0o700));
+        }
+        let dir = std::path::absolute(builder.tempdir()?.keep())?;
+        cmd.arg("--session-dir").arg(&dir);
+        dir
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let mut worker = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if dir.join("status.json").is_file() {
+            let status = read(&dir)?;
+            if status.state == "failed" {
+                return Err(error("adb_error", status.error.unwrap_or_default(), 4));
+            }
+            if status.readiness.is_some() && status.bytes > 0 {
+                let mut response = serde_json::to_value(status)?;
+                response["session_dir"] = json!(dir);
+                response["mark"] = query::mark(&dir)?.into();
+                return emit(&response);
+            }
+        }
+        if worker.try_wait()?.is_some() {
+            return Err(error("session_failed", "worker ended before readiness", 3));
+        }
+        if Instant::now() >= deadline {
+            let _ = new_file(&dir.join("stop"));
+            return Err(error(
+                "timeout",
+                "worker readiness timed out, stop requested",
+                6,
+            ));
+        }
+        thread::sleep(Duration::from_millis(20));
     }
 }
 
-fn footer_diagnostic(message: &str) -> (&str, bool) {
-    // Count the encoded JSON string, including its quotes. Control characters
-    // can occupy six bytes each even when their raw UTF-8 representation is one.
-    let mut encoded = 2;
-    let mut end = 0;
-    for (index, character) in message.char_indices() {
-        let bytes = match character {
-            '"' | '\\' | '\u{8}' | '\u{c}' | '\n' | '\r' | '\t' => 2,
-            '\u{0}'..='\u{1f}' => 6,
-            _ => character.len_utf8(),
+#[derive(Default)]
+struct Batch {
+    data: Vec<u8>,
+    rows: Vec<(u64, LogEntry)>,
+    summary: Summary,
+    publish: bool,
+}
+#[derive(Default)]
+struct Progress {
+    summary: Summary,
+    bytes: u64,
+}
+impl Progress {
+    fn apply(&self, s: &mut Status) {
+        s.visible_end = Position {
+            seq: self.summary.last.unwrap_or(0),
+            offset: self.bytes,
         };
-        if encoded + bytes > FOOTER_DIAGNOSTIC_JSON_BYTES {
+        s.entries = self.summary.count;
+        s.bytes = self.bytes;
+    }
+}
+
+fn write_batches(
+    mut sink: Box<dyn Write + Send>,
+    dir: PathBuf,
+    rx: mpsc::Receiver<Batch>,
+    progress: Arc<Mutex<Progress>>,
+) -> io::Result<()> {
+    let mut bytes = 0;
+    let mut index = if dir.as_os_str().is_empty() {
+        None
+    } else {
+        Some(query::index::Writer::live(&dir)?)
+    };
+    for batch in rx {
+        sink.write_all(&batch.data)?;
+        bytes += batch.data.len() as u64;
+        if let Some(i) = &mut index {
+            for (offset, row) in batch.rows {
+                i.push(offset, &row)?;
+            }
+        }
+        if batch.publish || index.is_none() {
+            sink.flush()?;
+            if let Some(i) = &mut index {
+                i.publish(bytes)?;
+            }
+            *progress.lock().unwrap() = Progress {
+                summary: batch.summary,
+                bytes,
+            };
+        }
+    }
+    // Windows can defer the modification time until the last writer closes.
+    #[cfg(windows)]
+    if let Some(i) = &mut index {
+        drop(sink);
+        i.publish(bytes)?;
+    }
+    Ok(())
+}
+fn confirmation(ok: bool) -> &'static str {
+    if ok { "confirmed" } else { "unconfirmed" }
+}
+
+fn run(config: Config, status: &mut Status, sink: Box<dyn Write + Send>) -> Result<()> {
+    let cancel = signal()?;
+    let mut session = Session::new();
+    let mut header =
+        DocumentHeader::live(session.id(), config.serial.clone(), config.buffers.clone());
+    header.source.capture_scope = config.scope.clone();
+    header.source.host_budgets = Some(
+        json!({"max_entries":config.max_entries,"max_bytes":config.max_bytes,"duration_secs":config.duration_secs}),
+    );
+    status.artifact_id = Some(header.artifact_id);
+    status.session_id = Some(session.id());
+    let dir = status.session_dir.clone();
+    let live = !dir.as_os_str().is_empty();
+    let mut batch = Batch {
+        publish: true,
+        ..Default::default()
+    };
+    document::encode(&mut batch.data, &header)?;
+    let mut bytes = batch.data.len() as u64;
+    let mut summary = Summary::default();
+    let mut line = Vec::new();
+    let progress = Arc::new(Mutex::new(Progress::default()));
+    let (tx, rx) = mpsc::sync_channel(3);
+    let (done, writer) = mpsc::channel();
+    let visible = progress.clone();
+    let path = dir.clone();
+    thread::spawn(move || {
+        let _ = done.send(write_batches(sink, path, rx, visible));
+    });
+    let (events, rx) = mpsc::sync_channel(2048);
+    let mut ctrl = Controller::default();
+    let mut handle: Option<adb::LogcatHandle> = None;
+    let mut names = ProcessNames::default();
+    let start = Instant::now();
+    let mut sample = start;
+    let mut sampling: Option<Arc<AtomicBool>> = None;
+    let deadline = start + Duration::from_secs(config.duration_secs);
+    let mut pulse = start;
+    let mut attempts = 0;
+    let mut failure = None;
+    let mut stopping = None;
+    let mut drain = "completed";
+    ctrl.request(
+        Intent::Capture(Target {
+            serial: config.serial.clone(),
+            buffers: config.buffers.clone(),
+        }),
+        false,
+        start,
+    );
+
+    loop {
+        let t = Instant::now();
+        let heartbeat = t >= pulse;
+        if heartbeat {
+            pulse = t + Duration::from_millis(if live { 100 } else { 25 });
+            batch.publish = true;
+            if live {
+                progress.lock().unwrap().apply(status);
+                if let Err(e) = status.publish() {
+                    failure = Some(e);
+                }
+            }
+        }
+        if let Phase::Failed(e) = ctrl.status() {
+            failure.get_or_insert_with(|| error("adb_error", e, 4));
+        }
+        if stopping.is_none()
+            && t >= deadline
+            && let Phase::Backoff { error: message, .. } = ctrl.status()
+        {
+            failure = Some(error("adb_error", message, 4));
+        }
+        if stopping.is_none() {
+            let reason = if failure.is_some() {
+                Some("failed")
+            } else if cancel.load(Ordering::Acquire) {
+                Some("interrupted")
+            } else if heartbeat && live && dir.join("stop").exists() {
+                Some("stopped")
+            } else if t >= deadline {
+                Some("duration_limit")
+            } else {
+                status.reason.as_deref()
+            };
+            if let Some(trigger) = reason {
+                stopping = Some(t);
+                status.reason = Some(trigger.into());
+                status.state = "stopping".into();
+                ctrl.request(Intent::Closed, false, t);
+                if let Some(flag) = &sampling {
+                    flag.store(true, Ordering::Release);
+                }
+                if let Some(h) = &mut handle {
+                    h.stop();
+                }
+            }
+        }
+        let elapsed = stopping.map(|s| t.duration_since(s)).unwrap_or_default();
+        if stopping.is_some() && handle.is_none() && sampling.is_none() {
             break;
         }
-        encoded += bytes;
-        end = index + character.len_utf8();
+        if elapsed >= Duration::from_secs(5) {
+            failure = Some(error("timeout", "ADB cleanup unconfirmed", 6));
+            break;
+        }
+        if batch.data.len() >= 65536 || batch.publish {
+            batch.summary = summary;
+            match tx.try_send(std::mem::take(&mut batch)) {
+                Ok(()) => (),
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    failure = Some(error("output_error", "writer disconnected", 5))
+                }
+                Err(mpsc::TrySendError::Full(b)) => {
+                    batch = b;
+                    if elapsed < Duration::from_secs(1) {
+                        thread::sleep(Duration::from_millis(1));
+                        continue;
+                    }
+                }
+            }
+        }
+        if let Some(Action::Start { id, target }) = ctrl.poll(t, true) {
+            attempts += 1;
+            session.begin_attempt().unwrap();
+            names = ProcessNames::default();
+            match adb::start_logcat_with_scope(
+                &config.adb,
+                &target.serial,
+                &target.buffers,
+                id,
+                events.clone(),
+                WakeSignal::default(),
+                &config.scope,
+            ) {
+                Ok(h) => handle = Some(h),
+                Err(e) => {
+                    ctrl.exited(id, e.clone(), t);
+                    failure = Some(error("adb_error", e, 4));
+                    continue;
+                }
+            }
+        }
+        if t >= sample
+            && sampling.is_none()
+            && !config.scope.is_dump()
+            && stopping.is_none()
+            && let Some(id) = ctrl.active_id()
+        {
+            sampling = Some(adb::spawn_process_query(
+                config.adb.clone(),
+                config.serial.clone(),
+                id,
+                events.clone(),
+                WakeSignal::default(),
+            ));
+            sample = t + Duration::from_secs(1);
+        }
+        let (id, event) = match rx.recv_timeout(Duration::from_millis(10)) {
+            Ok(BackendEvent::Processes {
+                session_id,
+                result,
+                observed_from,
+                observed_until,
+                ..
+            }) => {
+                sampling = None;
+                if Some(session_id) == ctrl.active_id() {
+                    names.update_ps(result.ok(), observed_from, observed_until);
+                }
+                continue;
+            }
+            Ok(BackendEvent::Logcat { session_id, event }) => (session_id, event),
+            _ => continue,
+        };
+        match event {
+            LogcatEvent::Started => {
+                ctrl.started(id, t);
+                session.stream_started().unwrap();
+                status.readiness = Some("adb_process_started".into());
+                status.state = "running".into();
+                pulse = t;
+            }
+            LogcatEvent::Stderr(s) => {
+                status.diagnostic_lines += 1;
+                status.last_diagnostic = Some(s);
+            }
+            LogcatEvent::Entry(queued) => {
+                if failure.is_some() || status.omitted_by_limit || elapsed >= Duration::from_secs(1)
+                {
+                    if elapsed >= Duration::from_secs(1) {
+                        drain = "deadline";
+                    }
+                    status.discarded_entries += 1;
+                    continue;
+                }
+                let (at, ms) = (queued.received_at(), queued.received_unix_ms());
+                let mut e = queued.into_inner();
+                names.observe(&e);
+                names.attribute(&mut e, at, !config.scope.is_dump());
+                e.provenance = session.next_record(ms);
+                let seq = match document::encode_record(&mut line, &header, &e) {
+                    Ok(seq) => seq,
+                    Err(e) => {
+                        failure = Some(error("record_error", e, 5));
+                        continue;
+                    }
+                };
+                if bytes + line.len() as u64 + 4096 > config.max_bytes {
+                    status.omitted_by_limit = true;
+                    status.reason.get_or_insert("max_bytes".into());
+                    status.discarded_entries += 1;
+                } else {
+                    if live {
+                        batch.rows.push((bytes, e));
+                    }
+                    bytes += line.len() as u64;
+                    batch.data.extend_from_slice(&line);
+                    summary.push(seq)?;
+                    if summary.count == config.max_entries {
+                        status.omitted_by_limit = true;
+                        status.reason.get_or_insert("max_entries".into());
+                    }
+                }
+            }
+            LogcatEvent::Exited {
+                code,
+                error: reader_error,
+            } => {
+                handle = None;
+                let t = Instant::now();
+                if stopping.is_none()
+                    && config.scope.is_dump()
+                    && code == Some(0)
+                    && reader_error.is_none()
+                {
+                    ctrl.completed(id, t);
+                    status.reason = Some("snapshot_complete".into());
+                } else {
+                    let message = reader_error
+                        .clone()
+                        .or_else(|| status.last_diagnostic.clone())
+                        .unwrap_or_else(|| format!("adb logcat exited {code:?}"));
+                    ctrl.exited(id, message.clone(), t);
+                    if stopping.is_none() {
+                        status.stream_interruptions += 1;
+                        if config.scope.is_dump() {
+                            failure = Some(error("adb_error", &message, 4));
+                        }
+                        status.last_stream_error = Some(message);
+                        status.state = "reconnecting".into();
+                    } else if let Some(e) = reader_error {
+                        failure = Some(error("adb_error", e, 4));
+                    }
+                }
+            }
+        }
     }
-    (&message[..end], end < message.len())
+    status.diagnostics_complete = handle.is_none();
+    let mut gaps = Vec::new();
+    for (kind, n) in [
+        ("stream_interruptions", status.stream_interruptions),
+        ("host_discarded_records", status.discarded_entries),
+    ] {
+        if n != 0 {
+            gaps.push(json!({"kind":kind,"count":n}));
+        }
+    }
+    if !gaps.is_empty() || failure.is_some() || status.omitted_by_limit {
+        status.capture_completeness = "partial".into();
+    }
+    let capture = CaptureStatus {
+        state: if failure.is_some() {
+            "failed"
+        } else {
+            "stopped"
+        }
+        .into(),
+        completeness: status.capture_completeness.clone(),
+        observed_unix_ms: unix_ms(),
+        known_gaps: gaps,
+        attempts,
+        stop_reason: status.reason.clone(),
+        ..Default::default()
+    };
+    document::encode(&mut line, &summary.finish(&header, capture))?;
+    if line.len() > 4096 {
+        return Err(error("record_error", "footer reserve exceeded", 5));
+    }
+    batch.data.extend_from_slice(&line);
+    batch.summary = summary;
+    batch.publish = true;
+    let until = Instant::now() + Duration::from_secs(2);
+    loop {
+        match tx.try_send(batch) {
+            Ok(()) => break,
+            Err(mpsc::TrySendError::Full(b)) if Instant::now() < until => {
+                batch = b;
+                thread::sleep(Duration::from_millis(5));
+            }
+            _ => break,
+        }
+    }
+    drop(tx);
+    let written = match writer.recv_timeout(Duration::from_secs(2)) {
+        Ok(Ok(())) => progress.lock().unwrap().bytes == bytes + line.len() as u64,
+        Ok(Err(e)) => {
+            failure = Some(error("output_error", e, 5));
+            false
+        }
+        Err(_) => false,
+    };
+    if !written {
+        failure.get_or_insert_with(|| error("output_backpressure", "footer write unconfirmed", 5));
+    }
+    progress.lock().unwrap().apply(status);
+    status.discarded_entries += summary.count - status.entries;
+    if failure.is_some() {
+        drain = "failed";
+    } else if status.omitted_by_limit {
+        drain = "budget";
+    }
+    status.shutdown = Some(
+        json!({"trigger":status.reason,"cleanup":confirmation(status.diagnostics_complete),"drain":drain,"footer_write":confirmation(written)}),
+    );
+    status.state = "completed".into();
+    if let Some(e) = failure {
+        return Err(e);
+    }
+    if status.reason.as_deref() == Some("interrupted") {
+        return Err(error("interrupted", "capture interrupted", 130));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 #[path = "capture_tests.rs"]
 mod tests;
-
-struct Packet {
-    bytes: Vec<u8>,
-    seq: Option<u64>,
-}
-
-/// Commit encoder state only once the corresponding packet has a writer slot.
-/// Closing admission releases pending immediately, so a stalled writer cannot
-/// prevent the consumer from draining the backend and receiving Exited.
-fn submit_pending(
-    admit: bool,
-    pending: &mut Option<(Packet, StreamEncoder)>,
-    encoder: &mut StreamEncoder,
-    write_tx: &mpsc::SyncSender<Packet>,
-    admitted_bytes: &mut u64,
-    admitted_entries: &mut u64,
-) -> Result<()> {
-    let Some((packet, next_encoder)) = pending.take() else {
-        return Ok(());
-    };
-    if !admit {
-        return Ok(());
-    }
-    let size = packet.bytes.len() as u64;
-    match write_tx.try_send(packet) {
-        Ok(()) => {
-            *encoder = next_encoder;
-            *admitted_bytes += size;
-            *admitted_entries += 1;
-            Ok(())
-        }
-        Err(TrySendError::Full(packet)) => {
-            *pending = Some((packet, next_encoder));
-            Ok(())
-        }
-        Err(TrySendError::Disconnected(_)) => {
-            Err(error("output_error", "output writer disconnected", 5))
-        }
-    }
-}
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Progress {
-    entries: u64,
-    bytes: u64,
-    seq: u64,
-}
-fn write_packets(
-    mut writer: impl Write,
-    rx: mpsc::Receiver<Packet>,
-    visible: &Mutex<Progress>,
-    notify: &mpsc::SyncSender<()>,
-) -> io::Result<()> {
-    let mut progress = Progress::default();
-    for packet in rx {
-        writer.write_all(&packet.bytes)?;
-        writer.flush()?;
-        progress.bytes += packet.bytes.len() as u64;
-        if let Some(seq) = packet.seq {
-            progress.entries += 1;
-            progress.seq = seq;
-        }
-        *visible.lock().unwrap() = progress;
-        let _ = notify.try_send(());
-    }
-    writer.flush()
-}
-fn progress(status: &mut Status, visible: &Mutex<Progress>) {
-    let published = *visible.lock().unwrap();
-    status.entries = published.entries;
-    status.bytes = published.bytes;
-    status.visible_end = Some(VisibleEnd {
-        seq: published.seq,
-        offset: published.bytes,
-    });
-}
-
-pub(super) fn run(
-    config: Config,
-    dir: Option<&Path>,
-    writer: Box<dyn Write + Send>,
-) -> Result<Status> {
-    let interrupted = Arc::new(AtomicBool::new(false));
-    let signal_flag = Arc::clone(&interrupted);
-    ctrlc::set_handler(move || signal_flag.store(true, Ordering::Release)).map_err(io_error)?;
-    run_capture(
-        &config,
-        dir,
-        writer,
-        interrupted,
-        |id, target, tx, cancelled, deadline| {
-            adb::start_logcat_with_scope(
-                &config.adb,
-                &target.serial,
-                &target.buffers,
-                id,
-                tx,
-                WakeSignal::default(),
-                &config.scope,
-                adb::LogcatStartOptions {
-                    transport: config.transport,
-                    deadline: Some(deadline),
-                    cancelled: Some(cancelled),
-                },
-            )
-        },
-        |tx| {
-            adb::spawn_process_query(
-                config.adb.clone(),
-                config.serial.clone(),
-                0,
-                tx,
-                WakeSignal::default(),
-            );
-            true
-        },
-    )
-}
-
-/// Interval between ps samples while following live text logs (the desktop
-/// viewer samples every 750 ms; hints expire after `PS_HINT_TTL`).
-const PS_POLL: Duration = Duration::from_secs(1);
-
-trait CaptureHandle {
-    fn stop(&mut self);
-}
-impl CaptureHandle for adb::LogcatHandle {
-    fn stop(&mut self) {
-        adb::LogcatHandle::stop(self);
-    }
-}
-
-/// The real capture loop also accepts controlled streams/writers in tests, so
-/// cancellation and finalization races exercise the production state machine.
-fn run_capture<H: CaptureHandle>(
-    config: &Config,
-    dir: Option<&Path>,
-    writer: Box<dyn Write + Send>,
-    interrupted: Arc<AtomicBool>,
-    mut start_stream: impl FnMut(
-        u64,
-        &Target,
-        mpsc::SyncSender<BackendEvent>,
-        &dyn Fn() -> bool,
-        Instant,
-    ) -> std::result::Result<H, String>,
-    // Starts one asynchronous ps sample that reports BackendEvent::Processes on
-    // the given channel; returns false when no sample was started.
-    mut query_processes: impl FnMut(mpsc::SyncSender<BackendEvent>) -> bool,
-) -> Result<Status> {
-    let start = Instant::now();
-    let deadline = start + Duration::from_secs(config.duration_secs);
-    let mut session = Session::new();
-    let buffers = config.buffers.clone();
-    let mut header = DocumentHeader::live(session.id(), config.serial.clone(), buffers.clone());
-    header.source.requested_buffers_scope = Some("capture_configuration".into());
-    header
-        .source
-        .extra
-        .insert("capture_scope".into(), json!(config.scope));
-    header.source.extra.insert(
-        "logcat_scope_args".into(),
-        json!(config.scope.logcat_args()),
-    );
-    header.source.extra.insert("host_budgets".into(), json!({
-        "duration_secs": config.duration_secs, "max_entries": config.max_entries, "max_bytes": config.max_bytes
-    }));
-    if config.transport == adb::LogTransport::Proto {
-        header.source.transport_format = Some("logcat_proto_experimental".into());
-        header
-            .normalization
-            .insert("protobuf_raw_payload".into(), json!("preserved_base64"));
-    }
-    let mut encoder = StreamEncoder::new(header.clone()).map_err(io_error)?;
-    let header_bytes = encoder.header_bytes().map_err(io_error)?;
-    if header_bytes.len() as u64 + FOOTER_RESERVE > config.max_bytes {
-        return Err(usage(
-            "native --max-bytes must fit its document header plus a 4096-byte footer reserve",
-        ));
-    }
-    let mut status = Status::new(dir.unwrap_or_else(|| Path::new("")));
-    status.record_schema_version = Some(header.schema_version);
-    status.artifact_id = Some(header.artifact_id);
-    status.session_id = Some(session.id());
-    status.visible_end = Some(VisibleEnd::default());
-    status.capture_completeness = Some("unknown".into());
-    status.stream_interruptions = Some(0);
-    let visible = Arc::new(Mutex::new(Progress::default()));
-    let published = Arc::clone(&visible);
-    let (write_tx, write_rx) = mpsc::sync_channel::<Packet>(1);
-    let (done_tx, done_rx) = mpsc::channel();
-    let (progress_tx, progress_rx) = mpsc::sync_channel(1);
-    std::thread::spawn(move || {
-        let _ = done_tx.send(write_packets(writer, write_rx, &published, &progress_tx));
-    });
-    let mut admitted_bytes = header_bytes.len() as u64;
-    write_tx
-        .send(Packet {
-            bytes: header_bytes,
-            seq: None,
-        })
-        .map_err(io_error)?;
-    let mut admitted_entries = 0u64;
-    let mut pending: Option<(Packet, StreamEncoder)> = None;
-    let (tx, rx) = mpsc::sync_channel(128);
-    let mut controller = Controller::default();
-    controller.request(
-        Intent::Capture(Target {
-            serial: config.serial.clone(),
-            buffers,
-        }),
-        false,
-        start,
-    );
-    let mut child: Option<H> = None;
-    let mut stopping: Option<StopState> = None;
-    let mut failure = None;
-    let mut writer_done = None;
-    let mut received = 0u64;
-    let mut attempts = 0u64;
-    let mut reconnects = 0u64;
-    let mut last_backend_error = None;
-    let mut incomplete_frame_at_stop = None;
-    let mut heartbeat = start - Duration::from_secs(1);
-    // Text records carry no process name. Name them from lifecycle lines in the
-    // stream and, for live follow captures only, from fresh ps samples (the
-    // same rule as the desktop viewer). Protobuf records carry the device cache.
-    let ps_enabled = config.transport == adb::LogTransport::Text
-        && config.scope == ciallogcat::capture_scope::CaptureScope::default();
-    let mut names = ciallogcat::process_names::ProcessNames::default();
-    let mut ps_in_flight = false;
-    let mut last_ps: Option<Instant> = None;
-
-    loop {
-        let tick = Instant::now();
-        if writer_done.is_none() {
-            match done_rx.try_recv() {
-                Ok(result) => {
-                    let message = result.as_ref().err().map_or_else(
-                        || "output writer ended unexpectedly".into(),
-                        ToString::to_string,
-                    );
-                    if failure
-                        .as_ref()
-                        .is_none_or(|e: &Error| e.code == "output_error")
-                    {
-                        failure = Some(error("output_error", message, 5));
-                    }
-                    writer_done = Some(result);
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    failure.get_or_insert_with(|| {
-                        error("output_error", "output writer disconnected", 5)
-                    });
-                    writer_done = Some(Err(io::Error::other("writer disconnected")));
-                }
-                Err(mpsc::TryRecvError::Empty) => (),
-            }
-        }
-        if let Phase::Failed(message) = controller.status() {
-            failure.get_or_insert_with(|| error("adb_error", message, 4));
-        }
-        if stopping.is_none() {
-            let reason = if failure.is_some() {
-                Some("failed")
-            } else if interrupted.load(Ordering::Acquire) {
-                Some("interrupted")
-            } else if dir.is_some_and(|d| d.join("stop").exists()) {
-                Some("stopped")
-            } else if tick >= deadline {
-                Some("duration_limit")
-            } else {
-                status.reason.as_deref()
-            };
-            if let Some(reason) = reason {
-                let stop = StopState::new(reason, tick);
-                status.reason = Some(reason.to_owned());
-                stopping = Some(stop);
-                controller.request(Intent::Closed, false, tick);
-                if let Some(child) = &mut child {
-                    child.stop();
-                }
-            }
-        }
-        let admit = stopping.as_mut().map_or_else(
-            || failure.is_none() && !status.omitted_by_limit,
-            |stop| stop.admit(tick, failure.is_some(), status.omitted_by_limit),
-        );
-        if let Err(e) = submit_pending(
-            admit,
-            &mut pending,
-            &mut encoder,
-            &write_tx,
-            &mut admitted_bytes,
-            &mut admitted_entries,
-        ) {
-            failure.get_or_insert(e);
-        }
-        if admitted_entries >= config.max_entries {
-            if stopping.is_none() {
-                status.reason = Some("max_entries".into());
-            }
-            status.omitted_by_limit = true;
-        }
-        if stopping.is_some() && controller.active_id().is_none() && pending.is_none() {
-            break;
-        }
-        if stopping.as_ref().is_some_and(|stop| tick >= stop.deadline) {
-            failure.get_or_insert_with(|| {
-                error(
-                    "adb_error",
-                    "owned ADB child did not acknowledge stop within five seconds",
-                    4,
-                )
-            });
-            break;
-        }
-        if let Some(Action::Start { id, target }) = controller.poll(tick, true) {
-            attempts += 1;
-            if session.begin_attempt().is_none() {
-                failure = Some(error(
-                    "identity_exhausted",
-                    "capture attempt counter exhausted",
-                    5,
-                ));
-                controller.exited(id, "identity exhausted".into(), tick);
-                continue;
-            }
-            let cancelled = || {
-                interrupted.load(Ordering::Acquire) || dir.is_some_and(|d| d.join("stop").exists())
-            };
-            match start_stream(id, &target, tx.clone(), &cancelled, deadline) {
-                Ok(handle) => child = Some(handle),
-                Err(message) => {
-                    if !cancelled() {
-                        last_backend_error = Some(message.clone());
-                        status.last_stream_error = Some(message.clone());
-                    }
-                    controller.exited(id, message, Instant::now());
-                }
-            }
-        }
-        match controller.status() {
-            Phase::Failed(message) => {
-                failure.get_or_insert_with(|| error("adb_error", message, 4));
-            }
-            Phase::Backoff { .. } => status.state = "reconnecting".into(),
-            Phase::Running => status.state = "running".into(),
-            Phase::Starting => status.state = "starting".into(),
-            _ => (),
-        }
-        if stopping.is_some() {
-            status.state = "stopping".into();
-        }
-        if ps_enabled
-            && stopping.is_none()
-            && !ps_in_flight
-            && matches!(controller.status(), Phase::Running)
-            && last_ps.is_none_or(|at| at.elapsed() >= PS_POLL)
-        {
-            ps_in_flight = query_processes(tx.clone());
-            last_ps = Some(Instant::now());
-        }
-        if heartbeat.elapsed() >= Duration::from_millis(500) {
-            progress(&mut status, &visible);
-            if let Some(dir) = dir
-                && let Err(e) = write_status(dir, &mut status)
-            {
-                failure.get_or_insert(e);
-            }
-            heartbeat = Instant::now();
-        }
-        // Do not read a second record while the single pending write is full.
-        // This propagates backpressure through the bounded backend channel.
-        if pending.is_some() {
-            let _ = progress_rx.recv_timeout(Duration::from_millis(25));
-            continue;
-        }
-        match rx.recv_timeout(Duration::from_millis(25)) {
-            Ok(BackendEvent::Logcat {
-                session_id: id,
-                event,
-            }) if controller.active_id() == Some(id) => match event {
-                LogcatEvent::Started => {
-                    if session.stream_started().is_none() {
-                        failure = Some(error(
-                            "identity_exhausted",
-                            "capture segment counter exhausted",
-                            5,
-                        ));
-                        continue;
-                    }
-                    controller.started(id, Instant::now());
-                    status.readiness = Some("adb_process_started".into());
-                    heartbeat = Instant::now() - Duration::from_secs(1);
-                }
-                LogcatEvent::Entry(queued) => {
-                    received += 1;
-                    let admit = stopping.as_mut().map_or_else(
-                        || status.reason.is_none() && failure.is_none(),
-                        |stop| {
-                            stop.admit(Instant::now(), failure.is_some(), status.omitted_by_limit)
-                        },
-                    );
-                    if !admit {
-                        continue;
-                    }
-                    let observed = queued.received_unix_ms();
-                    let received_at = queued.received_at();
-                    let mut entry = queued.into_inner();
-                    names.observe(&entry);
-                    names.attribute(&mut entry, received_at, ps_enabled);
-                    entry.provenance = session.next_record(observed);
-                    let mut next_encoder = encoder.clone();
-                    match next_encoder.record_bytes(&entry) {
-                        Ok(bytes)
-                            if admitted_bytes + bytes.len() as u64 + FOOTER_RESERVE
-                                <= config.max_bytes =>
-                        {
-                            let seq = entry.provenance.map(|identity| identity.seq);
-                            pending = Some((Packet { bytes, seq }, next_encoder));
-                        }
-                        Ok(_) => {
-                            if stopping.is_none() {
-                                status.reason = Some("max_bytes".into());
-                            }
-                            status.omitted_by_limit = true;
-                        }
-                        Err(e) => {
-                            failure = Some(error("record_error", e.to_string(), 5));
-                        }
-                    }
-                }
-                LogcatEvent::Stderr(line) => {
-                    status.diagnostic_lines += 1;
-                    status.last_diagnostic = Some(line);
-                }
-                LogcatEvent::Exited {
-                    code,
-                    error: message,
-                    incomplete_proto_frame,
-                } => {
-                    child = None;
-                    if stopping.is_none()
-                        && config.scope.is_dump()
-                        && code == Some(0)
-                        && message.is_none()
-                    {
-                        controller.completed(id, Instant::now());
-                        status.reason = Some("snapshot_complete".into());
-                        continue;
-                    }
-                    let unexpected = stopping.is_none();
-                    // Exited is emitted after reaping and both pipe readers.
-                    let exit_message = message
-                        .clone()
-                        .unwrap_or_else(|| format!("ADB stream exited with code {code:?}"));
-                    if unexpected {
-                        last_backend_error = Some(exit_message.clone());
-                        status.last_stream_error = Some(exit_message.clone());
-                    }
-                    controller.exited(id, exit_message, Instant::now());
-                    if unexpected {
-                        // Lifecycle lines may be missed across the gap.
-                        names = ciallogcat::process_names::ProcessNames::default();
-                        reconnects += 1;
-                        status.stream_interruptions = Some(reconnects);
-                        status.capture_completeness = Some("partial".into());
-                    } else if let Some(message) = message {
-                        if incomplete_proto_frame {
-                            // Reaping is confirmed, but the frame may have been
-                            // cut before or by our stop. Preserve that ambiguity.
-                            status.last_stream_error = Some(message.clone());
-                            incomplete_frame_at_stop = Some(message);
-                        } else {
-                            failure.get_or_insert_with(|| error("adb_error", message, 4));
-                        }
-                    }
-                }
-            },
-            Ok(BackendEvent::Processes {
-                observed_from,
-                observed_until,
-                result,
-                ..
-            }) => {
-                ps_in_flight = false;
-                names.update_ps(result.ok(), observed_from, observed_until);
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                failure
-                    .get_or_insert_with(|| error("adb_error", "backend channel disconnected", 4));
-            }
-            _ => (),
-        }
-    }
-    // Let an in-flight ps sample finish so its ADB child is reaped before exit.
-    let ps_deadline = Instant::now() + Duration::from_secs(2);
-    while ps_in_flight {
-        let Some(remaining) = ps_deadline.checked_duration_since(Instant::now()) else {
-            break;
-        };
-        match rx.recv_timeout(remaining) {
-            Ok(BackendEvent::Processes { .. }) | Err(_) => ps_in_flight = false,
-            Ok(_) => {}
-        }
-    }
-    if let Some(child) = &mut child {
-        child.stop();
-    }
-    status.diagnostics_complete = controller.active_id().is_none();
-    drop(rx);
-    drop(tx);
-    if (status.readiness.is_none() || (admitted_entries == 0 && reconnects > 0))
-        && let Some(message) = &last_backend_error
-    {
-        failure.get_or_insert_with(|| error("adb_error", message.clone(), 4));
-    }
-    // Finalization describes the successfully admitted prefix. It never claims
-    // complete device capture, and failed output intentionally has no footer.
-    let mut footer_enqueued = false;
-    if writer_done.is_none() {
-        let mut capture = CaptureStatus {
-            state: if failure.is_some() {
-                "failed"
-            } else {
-                "stopped"
-            }
-            .into(),
-            completeness: if received > admitted_entries
-                || reconnects > 0
-                || failure.is_some()
-                || incomplete_frame_at_stop.is_some()
-            {
-                "partial"
-            } else {
-                "unknown"
-            }
-            .into(),
-            observed_unix_ms: Some(now()),
-            ..CaptureStatus::default()
-        };
-        capture
-            .extra
-            .insert("stop_reason".into(), json!(status.reason));
-        capture.extra.insert("attempts".into(), json!(attempts));
-        if let Some(message) = last_backend_error {
-            let (diagnostic, truncated) = footer_diagnostic(&message);
-            capture
-                .extra
-                .insert("last_stream_error".into(), json!(diagnostic));
-            capture
-                .extra
-                .insert("last_stream_error_truncated".into(), json!(truncated));
-        }
-        status.capture_completeness = Some(capture.completeness.clone());
-        if received > admitted_entries {
-            capture
-                .known_gaps
-                .push(json!({"kind":"host_discarded_records","count":received-admitted_entries}));
-        }
-        if reconnects > 0 {
-            capture
-                .known_gaps
-                .push(json!({"kind":"stream_interruptions","count":reconnects,"loss":"unknown"}));
-        }
-        if let Some(diagnostic) = incomplete_frame_at_stop {
-            let (diagnostic, truncated) = footer_diagnostic(&diagnostic);
-            capture.known_gaps.push(json!({"kind":"incomplete_frame_at_stop","cause":"concurrent_with_host_stop","diagnostic":diagnostic,"diagnostic_truncated":truncated}));
-        }
-        if !status.diagnostics_complete {
-            capture.known_gaps.push(json!({
-                "kind":"host_stop_unconfirmed", "loss":"unknown"
-            }));
-        }
-        match encoder.finish_bytes(capture).map_err(io_error) {
-            Ok(bytes) if bytes.len() as u64 <= FOOTER_RESERVE => {
-                let mut packet = Packet { bytes, seq: None };
-                let until = Instant::now() + Duration::from_secs(2);
-                loop {
-                    match write_tx.try_send(packet) {
-                        Ok(()) => {
-                            footer_enqueued = true;
-                            break;
-                        }
-                        Err(TrySendError::Disconnected(_)) => {
-                            failure.get_or_insert_with(|| {
-                                error(
-                                    "output_error",
-                                    "output writer disconnected before footer",
-                                    5,
-                                )
-                            });
-                            break;
-                        }
-                        Err(TrySendError::Full(p)) => {
-                            packet = p;
-                            if Instant::now() >= until {
-                                failure.get_or_insert_with(|| {
-                                    error(
-                                        "output_backpressure",
-                                        "output stalled before document finalization",
-                                        5,
-                                    )
-                                });
-                                break;
-                            }
-                            std::thread::sleep(Duration::from_millis(10));
-                        }
-                    }
-                }
-            }
-            Ok(_) => {
-                failure.get_or_insert_with(|| {
-                    error("record_error", "footer exceeded reserved space", 5)
-                });
-            }
-            Err(e) => {
-                failure.get_or_insert(e);
-            }
-        }
-    }
-    drop(write_tx);
-    let mut writer_confirmed = false;
-    match writer_done
-        .map(Ok)
-        .unwrap_or_else(|| done_rx.recv_timeout(Duration::from_secs(2)))
-    {
-        Ok(Ok(())) => writer_confirmed = true,
-        Ok(Err(e)) => {
-            if failure.as_ref().is_none_or(|e| e.code == "output_error") {
-                failure = Some(error("output_error", e.to_string(), 5));
-            }
-        }
-        Err(e) => {
-            failure.get_or_insert_with(|| error("output_backpressure", e.to_string(), 5));
-        }
-    }
-    progress(&mut status, &visible);
-    status.state = if failure.is_some() {
-        "failed"
-    } else {
-        "completed"
-    }
-    .into();
-    status.discarded_entries = received.saturating_sub(status.entries);
-    if status.discarded_entries > 0 || failure.is_some() {
-        status.capture_completeness = Some("partial".into());
-    }
-    status.diagnostic_dropped_count = status.diagnostic_lines.saturating_sub(1);
-    if let Some(e) = &mut failure {
-        if e.code == "adb_error"
-            && let Some(diagnostic) = &status.last_diagnostic
-        {
-            e.message.push_str(": ");
-            e.message.push_str(diagnostic);
-        }
-        status.reason = Some(e.code.into());
-        status.error = Some(e.message.clone());
-    }
-    if let Some(stop) = stopping {
-        status.shutdown = Some(stop.finish(
-            status.diagnostics_complete,
-            footer_enqueued,
-            writer_confirmed,
-            failure.is_some(),
-            status.omitted_by_limit,
-        ));
-    }
-    if let Some(dir) = dir {
-        write_status(dir, &mut status)?;
-    }
-    if failure.is_some() || interrupted.load(Ordering::Acquire) {
-        if dir.is_none() {
-            let _ = writeln!(
-                io::stderr(),
-                "{}",
-                serde_json::to_string(&status).map_err(io_error)?
-            );
-        }
-        Err(failure.unwrap_or_else(|| {
-            error(
-                "interrupted",
-                "capture cancelled by user (SIGINT); owned ADB cleanup and document footer flush confirmed; exit 130 denotes cancellation",
-                130,
-            )
-        }))
-    } else {
-        Ok(status)
-    }
-}

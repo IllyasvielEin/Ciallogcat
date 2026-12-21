@@ -1,140 +1,154 @@
-//! Administrative closure is deliberately independent of worker status writes.
-//! An old or paused worker may still exist: this is not a process-death proof.
-use std::fs;
-use std::io::Write;
-use std::path::Path;
+//! A first-writer-wins administrative closure freezes a published prefix.
+//! A recorded PID is never treated as authority to signal a process.
+use super::*;
+use ciallogcat::session::SessionId;
 
-use serde_json::{Value, json};
-
-use super::{Result, Status, error, io_error, new_file, now, read_limited};
-
-const CLOSURE: &str = "management-closure.json";
-const STATUS_LIMIT: u64 = 131072;
-const CLOSURE_LIMIT: u64 = 262144;
-
-fn invalid(message: impl Into<String>) -> super::Error {
-    error("invalid_session", message, 3)
+#[derive(Clone, Copy, Default, Serialize, Deserialize, Debug)]
+pub(super) struct Position {
+    pub offset: u64,
+    pub seq: u64,
+}
+#[derive(Serialize, Deserialize, Default)]
+pub(super) struct Status {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub session_dir: PathBuf,
+    pub worker_pid: u32,
+    pub artifact_id: Option<SessionId>,
+    pub session_id: Option<SessionId>,
+    pub record_schema_version: u8,
+    pub state: String,
+    pub reason: Option<String>,
+    pub readiness: Option<String>,
+    pub error: Option<String>,
+    pub updated_unix_ms: u64,
+    pub stale: bool,
+    pub entries: u64,
+    pub bytes: u64,
+    pub visible_end: Position,
+    pub capture_completeness: String,
+    pub stream_interruptions: u64,
+    pub last_stream_error: Option<String>,
+    pub discarded_entries: u64,
+    pub omitted_by_limit: bool,
+    pub diagnostic_lines: u64,
+    pub last_diagnostic: Option<String>,
+    pub diagnostics_complete: bool,
+    pub shutdown: Option<Value>,
+    pub worker_exit_confirmed: Option<bool>,
+    pub management_closed_unix_ms: Option<u64>,
+}
+const CLOSED: &str = "management-closure.json";
+impl Status {
+    pub fn terminal(&self) -> bool {
+        matches!(&*self.state, "completed" | "failed" | "abandoned")
+    }
+    pub fn publish(&mut self) -> Result<()> {
+        self.updated_unix_ms = now();
+        if !self.session_dir.as_os_str().is_empty() {
+            let mut file = tempfile::NamedTempFile::new_in(&self.session_dir)?;
+            serde_json::to_writer(&mut file, self)?;
+            file.persist(self.session_dir.join("status.json"))
+                .map_err(|e| e.error)?;
+        }
+        Ok(())
+    }
 }
 
-fn parse_status(bytes: &[u8], query_source: bool) -> Result<Value> {
-    // Keep the existing query protocol's invalid_source distinction for JSON
-    // and envelope errors; filesystem/size errors retain their original codes.
-    let invalid_status = |message: String| {
-        error(
-            if query_source {
-                "invalid_source"
-            } else {
-                "invalid_session"
-            },
-            message,
-            3,
-        )
+fn bad(e: impl ToString) -> Error {
+    error("invalid_session", e, 3)
+}
+pub(super) fn read(dir: &Path) -> Result<Status> {
+    if !fs::symlink_metadata(dir).map_err(bad)?.is_dir() {
+        return Err(bad("invalid session directory"));
+    }
+    let closed = dir.join(CLOSED);
+    let load = |path: &Path| -> Result<Status> {
+        let meta = fs::symlink_metadata(path).map_err(bad)?;
+        if !meta.is_file() || meta.len() > 131072 {
+            return Err(bad("invalid status file"));
+        }
+        let mut bytes = Vec::new();
+        File::open(path)?.take(131073).read_to_end(&mut bytes)?;
+        let s: Status = serde_json::from_slice(&bytes).map_err(bad)?;
+        if s.kind != "status"
+            || s.bytes != s.visible_end.offset
+            || s.entries > s.visible_end.seq
+            || (s.entries == 0) != (s.visible_end.seq == 0)
+            || s.record_schema_version != document::SCHEMA_VERSION
+        {
+            return Err(bad("invalid published boundary"));
+        }
+        Ok(s)
     };
-    let value: Value =
-        ciallogcat::json_input::from_slice(bytes).map_err(|e| invalid_status(e.to_string()))?;
-    if value["schema_version"] != 1 || value["type"] != "status" || !value.is_object() {
-        return Err(invalid_status("unsupported session status envelope".into()));
+    let mut s = if closed.symlink_metadata().is_ok() {
+        load(&closed)?
+    } else {
+        let current = load(&dir.join("status.json"))?;
+        if closed.symlink_metadata().is_ok() {
+            load(&closed)?
+        } else {
+            current
+        }
+    };
+    if !s.terminal() && now().saturating_sub(s.updated_unix_ms) > 5000 {
+        s.stale = true;
+        s.state = "unknown".into();
     }
-    Ok(value)
+    Ok(s)
 }
-
-pub(super) fn closure_status(dir: &Path) -> Result<Option<Value>> {
-    let path = dir.join(CLOSURE);
-    match fs::symlink_metadata(&path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(io_error(e)),
-        Ok(_) => (),
+pub(super) fn manage(cmd: &str, mut a: Args) -> Result<()> {
+    let dir = PathBuf::from(a.required("session-dir")?);
+    if cmd == "status" {
+        a.done()?;
+        return emit(&read(&dir)?);
     }
-    let value: Value = ciallogcat::json_input::from_slice(&read_limited(&path, CLOSURE_LIMIT)?)
-        .map_err(|e| invalid(e.to_string()))?;
-    if value["schema_version"] != 1
-        || value["type"] != "administrative_closure"
-        || value["closed_unix_ms"].as_u64().is_none()
-    {
-        return Err(invalid("invalid administrative closure envelope"));
-    }
-    let mut snapshot = value["snapshot"].clone();
-    // Validate the stored snapshot as a real status, without filling in missing
-    // counters, identities or visibility bounds. Unknown extensions survive.
-    let status: Status =
-        serde_json::from_value(snapshot.clone()).map_err(|e| invalid(e.to_string()))?;
-    if status.schema_version != 1 || status.kind != "status" {
-        return Err(invalid("invalid administrative closure snapshot"));
-    }
-    let fields = snapshot
-        .as_object_mut()
-        .ok_or_else(|| invalid("invalid closure snapshot"))?;
-    fields.insert("state".into(), "abandoned".into());
-    fields.insert("reason".into(), "administratively_closed".into());
-    fields.insert("stale".into(), false.into());
-    fields.insert("worker_exit_confirmed".into(), false.into());
-    fields.insert(
-        "management_closed_unix_ms".into(),
-        value["closed_unix_ms"].clone(),
-    );
-    Ok(Some(snapshot))
-}
-
-pub(super) fn read_effective_status(dir: &Path) -> Result<Value> {
-    read_effective(dir, false)
-}
-
-pub(super) fn read_effective_query_status(dir: &Path) -> Result<Value> {
-    read_effective(dir, true)
-}
-
-fn read_effective(dir: &Path, query_source: bool) -> Result<Value> {
-    if let Some(status) = closure_status(dir)? {
-        return Ok(status);
-    }
-    let status = parse_status(
-        &read_limited(&dir.join("status.json"), STATUS_LIMIT)?,
-        query_source,
-    )?;
-    // Prefer a closure that won while status.json was being read.
-    Ok(closure_status(dir)?.unwrap_or(status))
-}
-
-pub(super) fn close_administratively(dir: &Path) -> Result<Value> {
-    let snapshot = read_effective_status(dir)?;
-    let status: Status =
-        serde_json::from_value(snapshot.clone()).map_err(|e| invalid(e.to_string()))?;
+    let deadline = Instant::now() + Duration::from_secs(a.number("wait-secs", 10, 1, 30)?);
+    let force = a.has("force");
+    a.done()?;
+    let mut status = read(&dir)?;
     if status.terminal() {
-        return Ok(snapshot);
+        return emit(&status);
     }
-    let closed = json!({"schema_version":1,"type":"administrative_closure",
-        "closed_unix_ms":now(),"snapshot":snapshot});
-    let bytes = serde_json::to_vec(&closed).map_err(io_error)?;
-    if bytes.len() as u64 + 1 > CLOSURE_LIMIT {
-        return Err(invalid("administrative closure exceeds size limit"));
+    let stop = dir.join("stop");
+    if let Err(e) = new_file(&stop)
+        && !stop.symlink_metadata()?.is_file()
+    {
+        return Err(e.into());
     }
-    let _: Value = ciallogcat::json_input::from_slice(&bytes)
-        .map_err(|e| invalid(format!("closure snapshot cannot be reread: {e}")))?;
-    let temporary = dir.join(format!(".management-closure-{}.tmp", uuid::Uuid::new_v4()));
-    let result = (|| {
-        let mut file = new_file(&temporary)?;
-        file.write_all(&bytes).map_err(io_error)?;
-        file.write_all(b"\n").map_err(io_error)?;
-        file.flush().map_err(io_error)?;
-        file.sync_all().map_err(io_error)?;
-        drop(file);
-        // Best effort acknowledgement recheck immediately before publication.
-        // The worker may still race afterwards; the response never claims exit.
-        let current = read_effective_status(dir)?;
-        let current_status: Status =
-            serde_json::from_value(current.clone()).map_err(|e| invalid(e.to_string()))?;
-        if current_status.terminal() {
-            return Ok(current);
+    loop {
+        std::thread::sleep(Duration::from_millis(25));
+        status = read(&dir)?;
+        if status.terminal() {
+            return emit(&status);
         }
-        // Atomic first-writer-wins publication of a fully written inode. No
-        // rename-overwrite fallback: unsupported filesystems fail closed.
-        match fs::hard_link(&temporary, dir.join(CLOSURE)) {
-            Ok(()) => (),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
-            Err(e) => return Err(io_error(e)),
+        if Instant::now() >= deadline {
+            break;
         }
-        closure_status(dir)?.ok_or_else(|| invalid("published closure disappeared"))
-    })();
-    let _ = fs::remove_file(&temporary);
-    result
+    }
+    if !force {
+        return Err(error(
+            "timeout",
+            "stop pending, check status or use stop --force to freeze the published prefix",
+            6,
+        ));
+    }
+    status.state = "abandoned".into();
+    status.reason = Some("administratively_closed".into());
+    status.stale = false;
+    status.worker_exit_confirmed = Some(false);
+    status.management_closed_unix_ms = Some(now());
+    let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
+    serde_json::to_writer(&mut temp, &status)?;
+    temp.as_file().sync_all()?;
+    let current = read(&dir)?;
+    if current.terminal() {
+        return emit(&current);
+    }
+    if let Err(e) = temp.persist_noclobber(dir.join(CLOSED))
+        && e.error.kind() != io::ErrorKind::AlreadyExists
+    {
+        return Err(e.error.into());
+    }
+    emit(&read(&dir)?)
 }

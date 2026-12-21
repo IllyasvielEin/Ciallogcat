@@ -261,10 +261,12 @@ pub fn spawn_process_query(
     session_id: u64,
     tx: SyncSender<BackendEvent>,
     wake: WakeSignal,
-) {
+) -> Arc<AtomicBool> {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let stop = cancelled.clone();
     spawn_query(tx, wake, move || {
         let observed_from = Instant::now();
-        let ps = |args: &[&str]| run_adb(&adb, args).map(|s| parse_processes(&s));
+        let ps = |args: &[&str]| run_adb_cancel(&adb, args, &stop).map(|s| parse_processes(&s));
         let result = match ps(&["-s", &serial, "shell", "ps", "-A", "-o", "PID,NAME"]) {
             Ok(m) if !m.is_empty() => Ok(m),
             _ => ps(&["-s", &serial, "shell", "ps", "-A"]),
@@ -277,9 +279,10 @@ pub fn spawn_process_query(
             result,
         }
     });
+    cancelled
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 fn start_logcat(
     adb: &Path,
     serial: &str,
@@ -451,24 +454,28 @@ fn read_bounded_lines(
         if n == 0 {
             return Ok(());
         }
-        if n > limit && !buf.ends_with(b"\n") {
+        let truncated = n > limit && !buf.ends_with(b"\n");
+        if truncated {
             reader.skip_until(b'\n')?;
         }
         buf.truncate(limit);
         while matches!(buf.last(), Some(b'\n' | b'\r')) {
             buf.pop();
         }
-        emit(&buf, n > limit);
+        emit(&buf, truncated);
     }
 }
 fn run_adb(adb: &Path, args: &[&str]) -> Result<String, String> {
+    run_adb_cancel(adb, args, &AtomicBool::new(false))
+}
+fn run_adb_cancel(adb: &Path, args: &[&str], cancel: &AtomicBool) -> Result<String, String> {
     let report = crate::diagnostics::run(
         adb,
         "query",
         args,
         Instant::now() + Duration::from_secs(5),
         16 * 1024 * 1024,
-        &AtomicBool::new(false),
+        cancel,
     );
     match report.status {
         "success" if !report.stdout.truncated => Ok(report.stdout.text),
