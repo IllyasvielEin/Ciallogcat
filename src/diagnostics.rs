@@ -147,49 +147,46 @@ pub(crate) fn run(
         return result;
     }
     result.attempted = true;
-    match adb_command(adb).args(args).spawn() {
-        Err(e) => result.error = Some(e.to_string()),
-        Ok(mut child) => {
-            let mut out = child.stdout.take().unwrap();
-            let mut err = child.stderr.take().unwrap();
-            loop {
-                let progress =
-                    result.stdout.read(&mut out, cap) | result.stderr.read(&mut err, cap);
+    // Wait for both pipes even if the direct child has already exited.
+    // A descendant can keep either descriptor open until the probe deadline.
+    let mut collect = || -> io::Result<_> {
+        let mut child = adb_command(adb).args(args).spawn()?;
+        let mut out = child.stdout.take().unwrap();
+        let mut err = child.stderr.take().unwrap();
+        loop {
+            let progress = result.stdout.read(&mut out, cap) | result.stderr.read(&mut err, cap);
+            if result.stdout.eof && result.stderr.eof {
                 match child.try_wait() {
-                    Ok(Some(exit)) if result.stdout.eof && result.stderr.eof => {
-                        result.exit = Some(Exit {
-                            code: exit.code(),
-                            success: exit.success(),
-                            description: exit.to_string(),
-                        });
-                        break;
-                    }
+                    Ok(Some(status)) => return Ok(status),
                     Err(e) => result.error = Some(e.to_string()),
-                    _ => (),
-                }
-                if let Some(reason) = stop() {
-                    result.status = reason;
-                }
-                if !result.status.is_empty()
-                    || result.error.is_some()
-                    || result.stdout.read_error.is_some()
-                    || result.stderr.read_error.is_some()
-                {
-                    let _ = child.kill();
-                    if let Ok(exit) = child.wait() {
-                        result.exit = Some(Exit {
-                            code: exit.code(),
-                            success: exit.success(),
-                            description: exit.to_string(),
-                        });
-                    }
-                    break;
-                }
-                if !progress {
-                    std::thread::sleep(Duration::from_millis(5));
+                    Ok(None) => (),
                 }
             }
+            if let Some(reason) = stop() {
+                result.status = reason;
+            }
+            if !result.status.is_empty()
+                || result.error.is_some()
+                || result.stdout.read_error.is_some()
+                || result.stderr.read_error.is_some()
+            {
+                let _ = child.kill();
+                return child.wait();
+            }
+            if !progress {
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
+    };
+    match collect() {
+        Ok(status) => {
+            result.exit = Some(Exit {
+                code: status.code(),
+                success: status.success(),
+                description: status.to_string(),
+            })
+        }
+        Err(e) => result.error = Some(e.to_string()),
     }
     result.stdout.finish();
     result.stderr.finish();
@@ -290,71 +287,39 @@ fn classify(result: &Probe) -> &'static str {
     if exit.success {
         return "success";
     }
-    let stderr = complete_error_lines(&result.stderr).to_ascii_lowercase();
-    let stdout = complete_error_lines(&result.stdout).to_ascii_lowercase();
-    let messages = stderr.lines().chain(stdout.lines()).map(|line| {
-        let line = line.trim();
-        let message = ["adb: ", "logcat: ", "getprop: "]
-            .iter()
-            .find_map(|prefix| line.strip_prefix(prefix))
-            .unwrap_or(line);
-        message.strip_prefix("error: ").unwrap_or(message)
+    // Anchor complete statements. A quoted example or arbitrary device serial
+    // must not turn a transport error into a permission or capability claim.
+    static CAUSES: std::sync::LazyLock<regex::RegexSet> = std::sync::LazyLock::new(|| {
+        regex::RegexSet::new([
+            concat!(
+                r"^(?:failed to get feature set: )?(?:device '.*' not found|device offline|",
+                r"device still connecting|device unauthorized\.|no devices/emulators found|",
+                r"more than one device/emulator|transport disconnected)$"
+            ),
+            concat!(
+                r"^(?:failed to .*: )?(?:permission denied|operation not permitted|",
+                r"not authorized|unauthorized|insufficient permissions)$"
+            ),
+            r"^(?:failed to .*: )?(?:not supported|inaccessible or not found|command not found)$",
+            r"^(?:(?:unknown|unrecognized|invalid|unsupported) option|unknown command)(?:[ :]|$)",
+        ])
+        .unwrap()
     });
-    // Host transport failures say nothing about the remote probe's permission
-    // or options. Match the outer structure: a serial may itself contain quotes
-    // and error phrases. `features` can wrap the same error in another prefix.
-    if messages.clone().any(|message| {
-        let message = message
-            .strip_prefix("failed to get feature set: ")
-            .unwrap_or(message);
-        (message.starts_with("device '") && message.ends_with("' not found"))
-            || matches!(
-                message,
-                "device offline"
-                    | "device still connecting"
-                    | "device unauthorized."
-                    | "no devices/emulators found"
-                    | "more than one device/emulator"
-                    | "transport disconnected"
-            )
-    }) {
-        return "unknown";
-    }
     let mut status = "unknown";
-    for message in messages {
-        // Accept a whole reason or the final reason of a failure statement,
-        // e.g. `logcat: failed to read statistics: Permission denied`.
-        let cause = message
-            .strip_prefix("failed to ")
-            .and_then(|failure| failure.rsplit_once(": ").map(|(_, cause)| cause))
-            .unwrap_or(message);
-        if matches!(
-            cause,
-            "permission denied"
-                | "operation not permitted"
-                | "not authorized"
-                | "unauthorized"
-                | "insufficient permissions"
-        ) {
-            return "permission_denied";
-        }
-        if matches!(
-            cause,
-            "not supported" | "inaccessible or not found" | "command not found"
-        ) || [
-            "unknown option",
-            "unrecognized option",
-            "invalid option",
-            "unsupported option",
-            "unknown command",
-        ]
-        .iter()
-        .any(|reason| {
-            message
-                .strip_prefix(reason)
-                .is_some_and(|tail| tail.is_empty() || tail.starts_with([' ', ':']))
-        }) {
-            status = "unsupported";
+    for output in [&result.stderr, &result.stdout] {
+        for line in complete_error_lines(output).lines() {
+            let line = line.trim().to_ascii_lowercase();
+            let msg = ["adb: ", "logcat: ", "getprop: "]
+                .iter()
+                .find_map(|prefix| line.strip_prefix(prefix))
+                .unwrap_or(&line);
+            let msg = msg.strip_prefix("error: ").unwrap_or(msg);
+            match CAUSES.matches(msg).iter().next() {
+                Some(0) => return "unknown",
+                Some(1) => status = "permission_denied",
+                Some(_) if status == "unknown" => status = "unsupported",
+                _ => (),
+            }
         }
     }
     status
