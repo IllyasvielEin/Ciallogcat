@@ -65,57 +65,38 @@ impl Watcher {
                 self.truncated_sample = true;
             }
         }
+        let now = ciallogcat::capture_facts::unix_ms();
         let mut changes = Vec::new();
-        let mut add = |kind, pid, name: &str| {
-            let mut end = name.len().min(256);
-            while !name.is_char_boundary(end) {
-                end -= 1;
-            }
-            changes.push(Change {
-                kind,
-                pid,
-                name: name[..end].into(),
-                name_truncated: end < name.len(),
-                observed_unix_ms: ciallogcat::capture_facts::unix_ms(),
-            });
-        };
-        if !self.truncated_sample
-            && let Some(previous) = &self.previous
-        {
-            for (&pid, name) in previous {
-                if next.get(&pid) != Some(name) {
-                    add("no_longer_observed", pid, name);
+        let first = self.previous.is_none();
+        let previous = self.previous.take().unwrap_or_default();
+        let mut compare =
+            |kind, sample: &BTreeMap<u32, Arc<str>>, other: &BTreeMap<u32, Arc<str>>| {
+                for (&pid, name) in sample {
+                    if other.get(&pid) == Some(name) {
+                        continue;
+                    }
+                    let end = name.floor_char_boundary(256);
+                    changes.push(Change {
+                        kind,
+                        pid,
+                        name: name[..end].into(),
+                        name_truncated: end < name.len(),
+                        observed_unix_ms: now,
+                    });
                 }
-            }
+            };
+        if !self.truncated_sample {
+            compare("no_longer_observed", &previous, &next);
         }
-        for (&pid, name) in &next {
-            if self
-                .previous
-                .as_ref()
-                .and_then(|previous| previous.get(&pid))
-                != Some(name)
-            {
-                add(
-                    if self.previous.is_some() {
-                        "appeared"
-                    } else {
-                        "first_observed"
-                    },
-                    pid,
-                    name,
-                );
-            }
-        }
+        let appeared = if first { "first_observed" } else { "appeared" };
+        compare(appeared, &next, &previous);
         self.current_known = true;
         // A capped observation cannot establish disappearances in the next one.
         self.previous = (!self.truncated_sample).then_some(next);
-        for change in &changes {
-            if self.recent.len() == MAX_CHANGES {
-                self.recent.pop_front();
-                self.omitted_changes = self.omitted_changes.saturating_add(1);
-            }
-            self.recent.push_back(change.clone());
-        }
+        self.recent.extend(changes.iter().cloned());
+        let omitted = self.recent.len().saturating_sub(MAX_CHANGES);
+        self.recent.drain(..omitted);
+        self.omitted_changes = self.omitted_changes.saturating_add(omitted as u64);
         changes
     }
 }
@@ -165,6 +146,20 @@ mod tests {
         let switched = watcher.observe("com.other", &sample(&[(9, "com.other")]));
         assert_eq!(switched.len(), 1);
         assert_eq!(watcher.recent.len(), 1);
+    }
+
+    #[test]
+    fn pid_replacement_uses_one_sample_time_and_truncates_at_a_character_boundary() {
+        let mut watcher = Watcher::default();
+        watcher.observe("com.app", &sample(&[(9, "com.app")]));
+        let name = format!("com.app:{}", "界".repeat(100));
+        let changes = watcher.observe("com.app", &sample(&[(9, &name)]));
+        assert_eq!(changes.len(), 2);
+        assert_eq!(changes[0].kind, "no_longer_observed");
+        assert_eq!(changes[1].kind, "appeared");
+        assert_eq!(changes[0].observed_unix_ms, changes[1].observed_unix_ms);
+        assert!(changes[1].name_truncated);
+        assert_eq!(changes[1].name, &name[..254]);
     }
 
     #[test]

@@ -33,18 +33,11 @@ impl RowSelection {
     pub fn retain_classified(&mut self, matches: &[usize], range: std::ops::Range<usize>) {
         // A suffix not yet classified by this generation is still selected.
         // Only visit selected rows in this slice, not the entire set per frame.
-        let excluded: Vec<_> = self
-            .rows
-            .range(range.clone())
-            .filter(|index| matches.binary_search(index).is_err())
-            .copied()
-            .collect();
-        for index in excluded {
-            self.rows.remove(&index);
-        }
+        let excluded = |i: &usize| matches.binary_search(i).is_err();
+        self.rows.extract_if(range.clone(), excluded).for_each(drop);
         if self
             .anchor
-            .is_some_and(|index| range.contains(&index) && matches.binary_search(&index).is_err())
+            .is_some_and(|i| range.contains(&i) && excluded(&i))
         {
             self.anchor = None;
         }
@@ -62,15 +55,10 @@ impl RowSelection {
             return false;
         };
         if extend {
-            let start = if let Some(anchor) = self.anchor {
-                // Pending membership is not a new anchor. Wait for this range
-                // to be classified instead of silently changing Shift behavior.
-                let Ok(start) = matches.binary_search(&anchor) else {
-                    return false;
-                };
-                start
-            } else {
-                end
+            // Pending membership is not a new anchor. Wait for this range
+            // to be classified instead of silently changing Shift behavior.
+            let Ok(start) = matches.binary_search(&self.anchor.unwrap_or(index)) else {
+                return false;
             };
             let range = matches[start.min(end)..=start.max(end)].iter().copied();
             if toggle {
