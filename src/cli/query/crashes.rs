@@ -5,6 +5,10 @@ use ciallogcat::model::package_owns_process;
 
 use ciallogcat::incident::{Hint::*, rule};
 
+pub(super) fn lines(e: &LogEntry) -> impl Iterator<Item = &str> {
+    e.message.lines().take(256).map(str::trim)
+}
+
 #[derive(Default, Serialize)]
 struct Incident {
     kind: &'static str,
@@ -207,7 +211,7 @@ impl Collector {
             }
         }
         let tag = e.tag.as_ref();
-        for s in e.message.lines().take(256).map(str::trim) {
+        for s in lines(e) {
             let previous = self
                 .open
                 .iter()

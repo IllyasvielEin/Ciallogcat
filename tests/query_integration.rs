@@ -253,6 +253,36 @@ fn nonmonotonic_time_unicode_regex_and_partial_pages_have_index_scan_parity() {
     assert_eq!(found, (1..=60).map(|n| n * 51).collect::<Vec<_>>());
 }
 #[test]
+fn crash_index_skips_routine_writers_and_keeps_multiline_openers_and_frames() {
+    let s = Sandbox::new();
+    let mut rows = Vec::new();
+    let mut add = |tag: &str, message: &str| {
+        let mut entry = row(rows.len() as u64 + 1, message, None);
+        entry["tag"] = tag.into();
+        rows.push(entry);
+    };
+    for _ in 0..512 {
+        add("ActivityManager", "Process com.example has died");
+        add("DEBUG", "ordinary event");
+    }
+    add("ActivityManager", "slow event\n  ANR in com.example");
+    add("ActivityManager", "Reason: input timed out");
+    add("DEBUG", "*** *** *** *** ***");
+    add(
+        "DEBUG",
+        "pid: 321, tid: 322, name: app  >>> com.example <<<",
+    );
+    add("DEBUG", "#00 pc 0000000001 /system/lib/libc.so");
+    let file = s.file(&rows);
+    let args = ["crashes", "--file", &file, "--all"];
+    let scan = s.ok(&args);
+    let indexed = s.ok(&[&args[..], &["--index"]].concat());
+    assert_eq!(scan["groups"].as_array().unwrap().len(), 2);
+    assert_eq!(indexed["groups"], scan["groups"]);
+    assert_eq!(indexed["scan"]["records"], 5);
+}
+
+#[test]
 fn damaged_sidecars_fall_back_and_foreign_files_are_never_overwritten() {
     let s = Sandbox::new();
     let file = s.file(&indexed_rows());

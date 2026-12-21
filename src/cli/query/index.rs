@@ -5,7 +5,7 @@ use super::*;
 use ciallogcat::model::{Level, package_owns_process};
 use crc32fast::hash as crc;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::{Seek, SeekFrom},
 };
 
@@ -56,6 +56,7 @@ pub(in crate::cli) struct Writer {
     logs: File,
     len: u64,
     chunk: Chunk,
+    started: HashSet<&'static str>,
 }
 impl Writer {
     fn new(mut file: File, logs: File) -> io::Result<Self> {
@@ -65,6 +66,7 @@ impl Writer {
             logs,
             len: HEAD,
             chunk: Chunk::default(),
+            started: HashSet::new(),
         })
     }
     pub fn live(dir: &Path) -> io::Result<Self> {
@@ -93,7 +95,13 @@ impl Writer {
                 .process
                 .as_ref()
                 .map_or_else(|| "?".into(), |s| format!("a{s}")));
-            if ciallogcat::incident::rule(&f.tag).is_some() {
+            // Only a matching opener can make later lines from this tag
+            // relevant. Keep that knowledge across chunks and live flushes.
+            if let Some((_, prefix, _)) = ciallogcat::incident::rule(&f.tag)
+                && (self.started.contains(prefix)
+                    || crashes::lines(e).any(|line| line.starts_with(prefix)))
+            {
+                self.started.insert(prefix);
                 add("c".into());
             }
         }

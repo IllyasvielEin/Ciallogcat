@@ -359,11 +359,11 @@ pub(super) fn run(cmd: &str, mut a: Args) -> Result<()> {
             } else {
                 (cursor.seen, cursor.at.offset, 0)
             };
-            let next = if offset == cursor.at.offset {
-                src.next(offset)?
-            } else {
-                src.read(offset)?
-            };
+            if offset != cursor.at.offset {
+                let gap = offset.checked_sub(cursor.at.offset).ok_or_else(stale)?;
+                src.reader.seek_relative(gap as i64)?;
+            }
+            let next = src.next(offset)?;
             if !all && bytes - byte_base + next - offset > budget.bytes {
                 stop = "scan_bytes";
                 break;
