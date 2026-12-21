@@ -317,6 +317,7 @@ pub(super) fn run(cmd: &str, mut a: Args) -> Result<()> {
     let mut reads = 0;
     let mut scanned = 0;
     let mut bytes = 0;
+    let (mut page_start, mut byte_start, mut pages) = (0, 0, 0u64);
     let start = Instant::now();
     let first = cursor.at;
     let mut stop = "upper_bound";
@@ -331,9 +332,8 @@ pub(super) fn run(cmd: &str, mut a: Args) -> Result<()> {
         }
         let mut hits = plan.iter().flat_map(|p| &p.hits);
         src.seek(cursor.at.offset)?;
-        let (base, byte_base) = (scanned, bytes);
         while cursor.at.offset < src.end.offset {
-            if !all && (scanned - base >= budget.records || bytes - byte_base >= budget.bytes) {
+            if !all && (scanned >= budget.records || bytes >= budget.bytes) {
                 stop = "scan_limit";
                 break;
             }
@@ -353,9 +353,16 @@ pub(super) fn run(cmd: &str, mut a: Args) -> Result<()> {
                 src.reader.seek_relative(gap as i64)?;
             }
             let next = src.next(offset)?;
-            if !all && bytes - byte_base + next - offset > budget.bytes {
-                stop = "scan_bytes";
-                break;
+            let len = next - offset;
+            if scanned - page_start >= budget.records || bytes - byte_start + len > budget.bytes {
+                if !all {
+                    stop = "scan_bytes";
+                    break;
+                }
+                // Drain each output page, preserving candidate order and open incidents.
+                out.flush()?;
+                (page_start, byte_start) = (scanned, bytes);
+                pages += 1;
             }
             let row = src.row()?;
             let seq = row.provenance.unwrap().seq;
@@ -400,7 +407,7 @@ pub(super) fn run(cmd: &str, mut a: Args) -> Result<()> {
             cursor.seen = ordinal + 1;
             cursor.filter = fingerprint;
             scanned += 1;
-            bytes += next - offset;
+            bytes += len;
             if !crash && !all && matched >= limit && next < src.end.offset {
                 stop = "limit";
                 break;
@@ -436,7 +443,7 @@ pub(super) fn run(cmd: &str, mut a: Args) -> Result<()> {
         "artifact_id":src.header.artifact_id,"mode":mode,"next_cursor":cursor.token(),"complete":complete,"has_more":!complete,
         "artifact_finalized":finalized,"source_status":src.status,"snapshot":src.end,"warnings":warnings,
         "validation":{"scope":if cursor.suffix{"tail_suffix"}else{"full_prefix"},"footer_seen":src.footer.is_some()},
-        "scan":{"records":scanned,"bytes":bytes,"file_bytes_read":reads,"start_offset":first.offset,"next_offset":cursor.at.offset,
+        "scan":{"records":scanned,"pages":pages+u64::from(scanned>0),"bytes":bytes,"file_bytes_read":reads,"start_offset":first.offset,"next_offset":cursor.at.offset,
             "last_seq":cursor.at.seq,"stop_reason":stop,"indexed":used_index},
         "evidence":{"summary":"Complete covers this query boundary only. Capture gaps may be unknown."}});
     if f.timed() || format != "json" {

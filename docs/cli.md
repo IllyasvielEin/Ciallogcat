@@ -165,8 +165,11 @@ short to fit the response. Use `get` for the complete record.
 | Message preview bytes | 0–16,384 |
 
 For a stream, select `--format jsonl` or `--format text`. Both emit a summary
-on stderr. `--all` scans the entire boundary and defaults to JSONL. Unprojected
-JSONL contains full native rows. Text output supports readable or absolute
+on stderr. `--all` scans the entire boundary and defaults to JSONL. Record and
+byte budgets split the scan into pages. Each page flushes streaming output
+while crash grouping continues across pages. `scan.pages` counts nonempty
+pages of decoded records. Unprojected JSONL contains full native rows.
+Text output supports readable or absolute
 received time and a process column of 0–4,096 cells. A width of 0 disables
 truncation. The device clock is shown as the original text.
 

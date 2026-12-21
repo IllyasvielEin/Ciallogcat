@@ -257,6 +257,7 @@ fn incident_matching_and_grouping_precede_utf8_preview_limits() {
         ]
         .concat();
         let result = s.ok(&args);
+        assert_eq!(result["scan"]["pages"], 8);
         assert_eq!(result["incidents"], 2);
         let g = &result["groups"][0];
         assert_eq!(g["occurrences"], 2);
@@ -269,4 +270,7 @@ fn incident_matching_and_grouping_precede_utf8_preview_limits() {
             (Some(1), Some(8))
         );
     }
+    let out = s.run(&["query", "--file", &file, "--all", "--max-scan-records=3"]);
+    assert_eq!(out.rows(), rows);
+    assert_eq!(out.summary()["scan"]["pages"], 3);
 }
