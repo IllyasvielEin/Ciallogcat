@@ -220,23 +220,9 @@ impl CiallogcatApp {
             }
         }
         let field = ui.add(egui::TextEdit::singleline(&mut self.files.path).desired_width(480.0));
-        if self.focus_input {
-            field.request_focus();
-            self.focus_input = false;
-        }
-        let submit = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        let path = self.files.path.trim();
-        if !path.is_empty()
-            && (submit
-                || ui
-                    .button(if opening {
-                        tr!("打开并验证")
-                    } else {
-                        tr!("保存")
-                    })
-                    .clicked())
-        {
-            self.submit_file(action, PathBuf::from(path));
+        let label = if opening { "打开并验证" } else { "保存" };
+        if self.submit_input(ui, field, label, !self.files.path.trim().is_empty()) {
+            self.submit_file(action, PathBuf::from(self.files.path.trim()));
             if action == SaveFirst {
                 self.dialog = Some(Dialog::Replace);
             }

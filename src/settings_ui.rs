@@ -2,6 +2,21 @@
 use super::*;
 
 impl CiallogcatApp {
+    pub fn submit_input(
+        &mut self,
+        ui: &mut egui::Ui,
+        field: egui::Response,
+        ok: &str,
+        valid: bool,
+    ) -> bool {
+        if std::mem::take(&mut self.focus_input) {
+            field.request_focus();
+        }
+        valid
+            && (ui.button(tr!(ok)).clicked()
+                || field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+    }
+
     pub fn dialogs(&mut self, ctx: &egui::Context) {
         let Some(dialog) = self.dialog else { return };
         let modal = egui::Modal::new(egui::Id::new("app_dialog")).show(ctx, |ui| {
@@ -57,15 +72,8 @@ impl CiallogcatApp {
                         egui::TextEdit::singleline(&mut self.preset)
                             .hint_text(tr!("例如：网络失败")),
                     );
-                    if self.focus_input {
-                        edit.request_focus();
-                        self.focus_input = false;
-                    }
-                    let name = self.preset.trim();
-                    if !name.is_empty()
-                        && (ui.button(tr!("保存")).clicked()
-                            || edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                    {
+                    if self.submit_input(ui, edit, "保存", !self.preset.trim().is_empty()) {
+                        let name = self.preset.trim();
                         self.cfg.saved_filters.retain(|p| p.name != name);
                         self.cfg.saved_filters.push(SavedFilter {
                             name: name.into(),

@@ -538,6 +538,22 @@ impl Drop for CiallogcatApp {
     }
 }
 
+/// A removable menu item. Return whether to retain it after this frame.
+fn choice(ui: &mut egui::Ui, name: &str, active: bool, hint: &str, pick: impl FnOnce()) -> bool {
+    ui.horizontal(|ui| {
+        let keep = !ui.small_button("×").on_hover_text(tr!(hint)).clicked();
+        if ui
+            .add(egui::Button::selectable(active, name).truncate())
+            .clicked()
+        {
+            pick();
+            ui.close();
+        }
+        keep
+    })
+    .inner
+}
+
 impl CiallogcatApp {
     fn toolbar(&mut self, root: &mut egui::Ui) {
         egui::Panel::top("capture")
@@ -620,23 +636,14 @@ impl CiallogcatApp {
             ui.label(tr!("可将原生 JSONL 日志文件拖入窗口打开。"));
         });
         ui.menu_button(tr!("筛选方案"), |ui| {
-            let mut deleted = false;
-            self.cfg.saved_filters.retain(|p| {
-                ui.horizontal(|ui| {
-                    if ui.selectable_label(false, &p.name).clicked() {
-                        self.cfg.filter = p.filter.clone();
-                        ui.close();
-                    }
-                    let keep = !ui
-                        .small_button("×")
-                        .on_hover_text(tr!("删除筛选方案"))
-                        .clicked();
-                    deleted |= !keep;
-                    keep
+            let presets = &mut self.cfg.saved_filters;
+            let len = presets.len();
+            presets.retain(|p| {
+                choice(ui, &p.name, false, "删除筛选方案", || {
+                    self.cfg.filter.clone_from(&p.filter);
                 })
-                .inner
             });
-            if deleted {
+            if len != presets.len() {
                 self.dirty();
             }
             if ui.button(tr!("保存当前筛选…")).clicked() {
@@ -838,40 +845,25 @@ impl CiallogcatApp {
                 self.live.packages();
             }
         } else {
-            let mut changed = false;
-            if self.cfg.filter_history.is_empty() {
+            let history = &mut self.cfg.filter_history;
+            let len = history.len();
+            let query = &mut self.cfg.filter.query;
+            if history.is_empty() {
                 ui.label(tr!("暂无筛选历史"));
             }
             egui::ScrollArea::vertical()
                 .max_height(235.0)
                 .show(ui, |ui| {
-                    self.cfg.filter_history.retain(|q| {
-                        ui.horizontal(|ui| {
-                            let delete = ui
-                                .small_button("×")
-                                .on_hover_text(tr!("删除此条历史"))
-                                .clicked();
-                            changed |= delete;
-                            if ui
-                                .add(
-                                    egui::Button::selectable(*q == self.cfg.filter.query, q)
-                                        .truncate(),
-                                )
-                                .clicked()
-                            {
-                                self.cfg.filter.query.clone_from(q);
-                                ui.close();
-                            }
-                            !delete
+                    history.retain(|q| {
+                        choice(ui, q, q == query, "删除此条历史", || {
+                            query.clone_from(q)
                         })
-                        .inner
                     });
                 });
             if ui.button(tr!("清空历史")).clicked() {
-                self.cfg.filter_history.clear();
-                changed = true;
+                history.clear();
             }
-            if changed {
+            if len != history.len() {
                 self.dirty();
             }
         }
