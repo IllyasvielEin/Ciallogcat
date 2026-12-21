@@ -77,9 +77,11 @@ fn new_file(path: &Path) -> io::Result<File> {
     o.write(true).create_new(true).open(path)
 }
 fn emit(value: &impl Serialize) -> Result<()> {
-    let mut out = io::stdout().lock();
-    serde_json::to_writer(&mut out, value)?;
-    out.write_all(b"\n")?;
+    emit_bytes(serde_json::to_vec(value)?)
+}
+fn emit_bytes(mut bytes: Vec<u8>) -> Result<()> {
+    bytes.push(b'\n');
+    io::stdout().lock().write_all(&bytes)?;
     Ok(())
 }
 

@@ -32,7 +32,7 @@ struct Budget {
     records: u64,
     bytes: u64,
     preview: usize,
-    fields: Vec<String>,
+    fields: Vec<&'static str>,
 }
 impl Budget {
     fn parse(a: &mut Args, cmd: &str) -> Result<Self> {
@@ -43,13 +43,14 @@ impl Budget {
             && let Some(list) = a.take("fields")
         {
             for key in list.split(',').map(str::trim) {
-                if !FIELDS.split(',').any(|k| k == key) {
-                    return Err(usage(format!("unknown field {key}")));
-                }
-                if fields.iter().any(|k| k == key) {
+                let name = FIELDS
+                    .split(',')
+                    .find(|k| *k == key)
+                    .ok_or_else(|| usage(format!("unknown field {key}")))?;
+                if fields.contains(&name) {
                     return Err(usage(format!("duplicate field {key}")));
                 }
-                fields.push(key.to_owned());
+                fields.push(name);
             }
         }
         Ok(Self {
@@ -65,47 +66,49 @@ impl Budget {
         let msg = preview(&e.message, n);
         let clipped = msg.len() < e.message.len();
         let size = if n == usize::MAX { n } else { 256 };
-        let mut row = json!({"seq":p.seq,"message":msg});
-        if let Some(log) = e.log_fields() {
-            row["tag"] = preview(&log.tag, size).into();
-            row["level"] = log.level.short().into();
-            if log.tag.len() > size {
-                row["metadata_preview_truncated"] = true.into();
-            }
-        } else {
-            row["kind"] = json!(e.kind);
-        }
-        if clipped {
-            row["message_bytes"] = e.message.len().into();
-            row["preview_truncated"] = true.into();
-        }
-        if let Some(loss) = e.text_loss
-            && (loss.invalid_utf8_replaced || loss.truncated)
-        {
-            row["text_loss"] = json!(loss);
-        }
-        if self.fields.is_empty() {
-            return row;
-        }
-        let mut result = json!({});
-        for key in &self.fields {
-            result[key] = match key.as_str() {
+        let log = e.log_fields();
+        let fields: &[&str] = match self.fields.as_slice() {
+            [] if log.is_some() => &["seq", "level", "tag", "message"],
+            [] => &["seq", "kind", "message"],
+            selected => selected,
+        };
+        let mut row = json!({});
+        for &key in fields {
+            row[key] = match key {
+                "seq" => p.seq.into(),
+                "message" => msg.into(),
+                "level" => log.map(|f| f.level.short()).into(),
+                "tag" => log.map(|f| preview(&f.tag, size)).into(),
                 "kind" => json!(e.kind),
-                "pid" => json!(e.log_fields().map(|f| f.pid)),
-                "tid" => json!(e.log_fields().map(|f| f.tid)),
-                "time" => json!(e.log_fields().map(|f| preview(&f.time, size))),
-                "observed_unix_ms" => json!(p.observed_unix_ms),
+                "pid" => log.map(|f| f.pid).into(),
+                "tid" => log.map(|f| f.tid).into(),
+                "time" => log.map(|f| preview(&f.time, size)).into(),
+                "observed_unix_ms" => p.observed_unix_ms.into(),
                 "segment" => p.segment.into(),
                 "attempt" => p.attempt.into(),
-                "process" => json!(e.process.as_deref().map(|s| preview(s, size))),
+                "process" => e.process.as_deref().map(|s| preview(s, size)).into(),
                 "process_source" => json!(e.process_source),
                 "text_loss" => json!(e.text_loss),
                 "preview_truncated" => clipped.into(),
                 "message_bytes" => e.message.len().into(),
-                _ => row[key].take(),
+                _ => unreachable!("validated field"),
             };
         }
-        result
+        if self.fields.is_empty() {
+            if e.tag.len() > size {
+                row["metadata_preview_truncated"] = true.into();
+            }
+            if clipped {
+                row["message_bytes"] = e.message.len().into();
+                row["preview_truncated"] = true.into();
+            }
+            if let Some(loss) = e.text_loss
+                && (loss.invalid_utf8_replaced || loss.truncated)
+            {
+                row["text_loss"] = json!(loss);
+            }
+        }
+        row
     }
     fn append(&self, rows: &mut Vec<Value>, left: &mut usize, e: &LogEntry) -> bool {
         let mut n = self.preview;
@@ -146,8 +149,9 @@ fn get(mut src: Source, seq: u64, mut a: Args) -> Result<()> {
         let next = offset + end;
         let response = json!({"type":"record","artifact_id":src.header.artifact_id,"seq":seq,"view":view,"record_json_chunk":&rest[..end],
             "record_bytes":raw.len(),"complete":next==raw.len(),"next_text_offset":next,"text_offset":offset});
-        if serde_json::to_vec(&response)?.len() < cap {
-            return emit(&response);
+        let encoded = serde_json::to_vec(&response)?;
+        if encoded.len() < cap {
+            return emit_bytes(encoded);
         }
         end = rest.floor_char_boundary(end * 3 / 4);
     }
@@ -485,10 +489,11 @@ pub(super) fn run(cmd: &str, mut a: Args) -> Result<()> {
     } else {
         response["records"] = rows.into();
     }
-    if serde_json::to_vec(&response)?.len() >= budget.response {
+    let encoded = serde_json::to_vec(&response)?;
+    if encoded.len() >= budget.response {
         return Err(usage("increase --max-response-bytes"));
     }
-    emit(&response)
+    emit_bytes(encoded)
 }
 
 #[cfg(test)]

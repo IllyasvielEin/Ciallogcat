@@ -13,49 +13,22 @@ fn full_streams_cross_empty_pages_and_preserve_long_inputs() {
         .map(|i| row(i, if i % 25 == 0 { &huge } else { "noise" }, None))
         .collect();
     let file = s.file(&rows);
-    let out = s.run(&[
-        "query",
-        "--file",
-        &file,
+    let query = |args: &[&str]| s.run(&[&["query", "--file", &file][..], args].concat());
+    let out = query(&[
         "--query=🦊",
         "--all",
         "--max-scan-records=2",
-        "--preview-bytes",
-        "3",
+        "--preview-bytes=3",
         "--max-response-bytes=8192",
     ]);
-    assert_eq!(
-        out.rows(),
-        [
-            rows[24].clone(),
-            rows[49].clone(),
-            rows[74].clone(),
-            rows[99].clone()
-        ]
-    );
+    assert!(out.rows().iter().eq(rows.iter().skip(24).step_by(25)));
     assert!(out.stderr.len() <= 8192);
     assert_eq!(out.summary()["complete"], true);
     assert_eq!(out.summary()["scan"]["records"], 101);
     assert_eq!(out.summary()["records_returned"], 4);
-    let out = s.run(&[
-        "query",
-        "--file",
-        &file,
-        "--format=jsonl",
-        "--fields",
-        "seq,message",
-        "--limit",
-        "1",
-    ]);
+    let out = query(&["--format=jsonl", "--fields", "seq,message", "--limit=1"]);
     assert_eq!(out.rows(), [json!({"seq":1,"message":"noise"})]);
-    let page = s.ok(&[
-        "query",
-        "--file",
-        &file,
-        "--limit=2",
-        "--cursor",
-        cursor(&out.summary()),
-    ]);
+    let page = query(&["--limit=2", "--cursor", cursor(&out.summary())]).page();
     assert_eq!(seqs(&page), [2, 3]);
 }
 #[test]
@@ -73,27 +46,19 @@ fn combined_filters_and_structural_rows() {
         entry_row(3, LogEntry::marker("Timeout"), None),
         entry_row(4, LogEntry::unparsed("Timeout"), None),
     ]);
-    let run = |opts: &[&str]| seqs(&s.ok(&[&["query", "--file", &file][..], opts].concat()));
-    assert_eq!(
-        run(&[
-            "--query",
-            "timeout",
-            "--ignore-case",
-            "--package",
-            "com.shop",
-            "--pid",
-            "42",
-            "--tid",
-            "43",
-            "--tag",
-            "App",
-            "--tag-exclude",
-            "System",
-            "--min-level",
-            "I"
-        ]),
-        [1]
-    );
+    let query = |opts: &[&str]| s.ok(&[&["query", "--file", &file][..], opts].concat());
+    let run = |opts: &[&str]| seqs(&query(opts));
+    let filters = [
+        "--query=timeout",
+        "--ignore-case",
+        "--package=com.shop",
+        "--pid=42",
+        "--tid=43",
+        "--tag=App",
+        "--tag-exclude=System",
+        "--min-level=I",
+    ];
+    assert_eq!(run(&filters), [1]);
     assert_eq!(run(&["--query", "Timeout"]), [1, 2, 3, 4]);
     assert_eq!(run(&["--query", "^HTTP T.*out$", "--regex"]), [1, 2]);
     for arg in [
@@ -105,12 +70,24 @@ fn combined_filters_and_structural_rows() {
     ] {
         assert!(run(&[arg, "--tag=App"]).is_empty());
     }
-    let page = s.ok(&["query", "--file", &file, "--fields=pid,kind,seq,level"]);
+    let page = query(&["--fields=pid,kind,seq,level"]);
     assert_eq!(
         page["records"][2],
         json!({"seq":3,"kind":"event","pid":null,"level":null})
     );
     assert_eq!(page["records"][3]["kind"], "unparsed");
+    let fields = "seq,level,tag,message,pid,tid,time,observed_unix_ms,kind,process,process_source,\
+                  text_loss,message_bytes,preview_truncated,segment,attempt";
+    let page = query(&["--fields", fields, "--preview-bytes=4"]);
+    assert_eq!(
+        page["records"][0],
+        json!({
+            "seq":1, "level":"I", "tag":"AppTag", "message":"HTTP", "pid":42, "tid":43,
+            "time":"10-28 00:00:00.000", "observed_unix_ms":1, "kind":"entry", "process":"com.shop:child",
+            "process_source":null, "text_loss":null, "message_bytes":12, "preview_truncated":true,
+            "segment":1, "attempt":1
+        })
+    );
 }
 #[test]
 fn host_time_bounds_are_half_open_and_relative_anchors_survive_paging() {
