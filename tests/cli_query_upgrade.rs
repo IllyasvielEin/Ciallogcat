@@ -133,7 +133,21 @@ fn host_time_bounds_are_half_open_and_relative_anchors_survive_paging() {
     );
     let opts = ["query", "--file", &file, "--since=1000d", "--limit=2"];
     let first = s.ok(&opts);
-    let next = s.ok(&[&opts[..], &["--cursor", cursor(&first)]].concat());
+    let resume = [&opts[..], &["--cursor", cursor(&first)]].concat();
+    for extra in [
+        "--pid=42",
+        "--tid=43",
+        "--query=x",
+        "--package=app",
+        "--tag=App",
+        "--tag-exclude=Diag",
+        "--min-level=W",
+        "--time-basis=device",
+        "--ignore-case",
+    ] {
+        assert_eq!(s.fail(&[&resume[..], &[extra]].concat()), "cursor_mismatch");
+    }
+    let next = s.ok(&[&resume[..], &["--fields=seq", "--index"]].concat());
     assert_eq!(first["time_window"], next["time_window"]);
     assert_eq!(seqs(&next), [3, 4]);
     for bad in [

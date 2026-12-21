@@ -15,6 +15,8 @@ pub(super) fn calendar(ns: i128) -> Option<Timestamp> {
     Timestamp::new(secs, (ns % 1_000_000_000) as i32).ok()
 }
 
+// Bind the cursor to every input, including the fixed relative-time anchor.
+#[derive(Serialize)]
 pub(super) struct Filter {
     pub spec: FilterSpec,
     pub pid: Option<u32>,
@@ -24,6 +26,7 @@ pub(super) struct Filter {
     pub until: Option<i128>,
     pub basis: String,
     pub anchor: u64,
+    #[serde(skip)]
     matcher: Option<Regex>,
 }
 impl Filter {
@@ -35,9 +38,8 @@ impl Filter {
             }
             Ok(s)
         };
-        let query = field("query")?;
-        let tag_include = field("tag")?;
-        let tag_exclude = field("tag-exclude")?;
+        let (query, tag_include, tag_exclude) =
+            (field("query")?, field("tag")?, field("tag-exclude")?);
         let package = field("package")?.trim().to_owned();
         let min_level = match &*a.take("min-level").unwrap_or_default().to_ascii_uppercase() {
             "" | "V" | "VERBOSE" => Level::Verbose,
@@ -72,7 +74,6 @@ impl Filter {
         if since.zip(until).is_some_and(|(a, b)| a >= b) {
             return Err(usage("--since must precede --until"));
         }
-        let basis = a.choice("time-basis", "received|device")?;
         Ok(Self {
             spec,
             matcher,
@@ -81,7 +82,7 @@ impl Filter {
             package,
             since,
             until,
-            basis,
+            basis: a.choice("time-basis", "received|device")?,
             anchor,
         })
     }
@@ -101,12 +102,9 @@ impl Filter {
         self.since.is_none_or(|s| t >= s) && self.until.is_none_or(|u| t < u)
     }
     pub fn matches(&self, e: &LogEntry) -> Result<bool> {
-        if self
-            .pid
-            .is_some_and(|p| e.log_fields().is_none_or(|f| f.pid != p))
-            || self
-                .tid
-                .is_some_and(|p| e.log_fields().is_none_or(|f| f.tid != p))
+        let log = e.log_fields();
+        if self.pid.is_some_and(|id| log.map(|f| f.pid) != Some(id))
+            || self.tid.is_some_and(|id| log.map(|f| f.tid) != Some(id))
             || !entry_matches(e, &self.spec, self.matcher.as_ref())
         {
             return Ok(false);
@@ -114,18 +112,17 @@ impl Filter {
         if !self.timed() {
             return Ok(true);
         }
-        let ms = e
-            .provenance
-            .and_then(|p| p.observed_unix_ms)
-            .filter(|_| self.basis == "received")
-            .ok_or_else(|| {
-                error(
-                    "time_unavailable",
-                    "no absolute timestamp for the selected clock",
-                    3,
-                )
-            })?;
-        Ok(self.contains(ms))
+        match (
+            self.basis.as_str(),
+            e.provenance.and_then(|p| p.observed_unix_ms),
+        ) {
+            ("received", Some(ms)) => Ok(self.contains(ms)),
+            _ => Err(error(
+                "time_unavailable",
+                "no absolute timestamp for the selected clock",
+                3,
+            )),
+        }
     }
 }
 

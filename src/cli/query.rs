@@ -262,11 +262,10 @@ pub(super) fn run(cmd: &str, mut a: Args) -> Result<()> {
     if start_at.is_some() && (start_at.as_deref() != Some("end") || token.is_some()) {
         return Err(usage("use --start-at end without --cursor"));
     }
-    let mut cursor = token
-        .as_deref()
-        .map(Cursor::parse)
-        .transpose()?
-        .unwrap_or_default();
+    let mut cursor = match &token {
+        Some(s) => Cursor::parse(s)?,
+        None => Cursor::default(),
+    };
     let mode = a.choice(
         "mode",
         if cursor.tail || start_at.is_some() {
@@ -288,16 +287,7 @@ pub(super) fn run(cmd: &str, mut a: Args) -> Result<()> {
         cursor.anchor = now();
     }
     let f = Filter::parse(&mut a, cursor.anchor, crash)?;
-    let fingerprint = hash((
-        cmd,
-        serde_json::to_string(&f.spec)?,
-        f.pid,
-        f.tid,
-        f.since,
-        f.until,
-        &f.basis,
-        &f.package,
-    )) | 1;
+    let fingerprint = hash((cmd, serde_json::to_vec(&f)?)) | 1;
     if cursor.filter != 0 && cursor.filter != fingerprint {
         return Err(error("cursor_mismatch", "filters or command changed", 3));
     }
@@ -331,13 +321,11 @@ pub(super) fn run(cmd: &str, mut a: Args) -> Result<()> {
     let mut stop = "upper_bound";
     let mut used_index = false;
     loop {
-        let plan = if indexed {
-            index::plan(&mut src, &f, crash, cursor.seen)
-        } else {
-            None
-        };
-        used_index |= plan.is_some();
+        let plan = indexed
+            .then(|| index::plan(&mut src, &f, crash, cursor.seen))
+            .flatten();
         if let Some(p) = &plan {
+            used_index = true;
             unresolved += p.unresolved;
         }
         let mut hits = plan.iter().flat_map(|p| &p.hits);
