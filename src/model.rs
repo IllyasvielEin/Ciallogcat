@@ -114,26 +114,6 @@ impl LogEntryKind {
     }
 }
 
-/// Log metadata exists only for successfully parsed log records. The internal
-/// slots on `LogEntry` are not evidence for event/unparsed rows; consumers must
-/// use this projection instead of exposing or filtering their placeholder values.
-#[derive(Clone, Copy, Debug)]
-pub struct LogFields<'a> {
-    pub time: &'a str,
-    pub pid: u32,
-    pub tid: u32,
-    pub level: Level,
-    pub tag: &'a str,
-    pub process: Option<&'a str>,
-    pub process_source: Option<ProcessSource>,
-}
-
-impl<'a> LogFields<'a> {
-    pub fn process_name(self) -> &'a str {
-        self.process.unwrap_or("—")
-    }
-}
-
 /// A sampled process name is a hint, not proof of a log's process instance.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -168,16 +148,9 @@ pub struct LogEntry {
 }
 
 impl LogEntry {
-    pub fn log_fields(&self) -> Option<LogFields<'_>> {
-        (self.kind == LogEntryKind::Log).then_some(LogFields {
-            time: &self.time,
-            pid: self.pid,
-            tid: self.tid,
-            level: self.level,
-            tag: &self.tag,
-            process: self.process.as_deref(),
-            process_source: self.process_source,
-        })
+    /// Event and unparsed rows have no usable Android metadata.
+    pub fn log_fields(&self) -> Option<&Self> {
+        (self.kind == LogEntryKind::Log).then_some(self)
     }
 
     /// Conservative owned-text and per-row index/accounting cost. LogStore
@@ -234,46 +207,32 @@ impl LogEntry {
     }
 
     pub fn process_name(&self) -> &str {
-        self.log_fields().map_or("—", LogFields::process_name)
+        self.log_fields()
+            .and_then(|e| e.process.as_deref())
+            .unwrap_or("—")
     }
-
     pub fn matches_package(&self, package: &str) -> bool {
-        if package.is_empty() {
-            return true;
+        package.is_empty()
+            || self
+                .log_fields()
+                .and_then(|e| e.process.as_deref())
+                .is_some_and(|p| package_owns_process(package, p))
+    }
+}
+
+/// Complete, unabridged clipboard format.
+impl std::fmt::Display for LogEntry {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.log_fields().is_none() {
+            return write!(out, "[{}] {}", self.kind.label(), self.message);
         }
-        let Some(process) = self.log_fields().and_then(|fields| fields.process) else {
-            return false;
-        };
-        package_owns_process(package, process)
-    }
-
-    /// Format one complete record using the same text as clipboard export.
-    pub fn copy_text(&self) -> String {
-        let mut text = String::new();
-        self.append_copy_text(&mut text);
-        text
-    }
-
-    pub fn append_copy_text(&self, text: &mut String) {
-        use std::fmt::Write;
-        let Some(fields) = self.log_fields() else {
-            write!(text, "[{}] {}", self.kind.label(), self.message)
-                .expect("writing to a String cannot fail");
-            return;
-        };
-        let process = fields.process_name();
+        let level = self.level.short();
+        let process = self.process_name();
         write!(
-            text,
-            "{} {:>5} {:>5} {} {:<24} {}: {}",
-            fields.time,
-            fields.pid,
-            fields.tid,
-            fields.level.short(),
-            process,
-            fields.tag,
-            self.message
+            out,
+            "{} {:>5} {:>5} {level} {process:<24} {}: {}",
+            self.time, self.pid, self.tid, self.tag, self.message
         )
-        .expect("writing to a String cannot fail");
     }
 }
 
@@ -306,7 +265,7 @@ mod tests {
                         let mut entry =
                             LogEntry::new("12:34", pid, tid, "标签", Level::Info, message);
                         entry.process = process.map(Arc::from);
-                        let output = entry.copy_text();
+                        let output = entry.to_string();
                         assert!(output.ends_with(&format!("标签: {message}")));
                         assert!(output.contains(&format!(
                             "{pid:>5} {tid:>5} I {:<24}",
@@ -331,17 +290,17 @@ mod tests {
                 assert!(!row.is_unresolved_process());
                 assert!(row.matches_package(""));
                 assert!(!row.matches_package("fake.process"));
-                assert_eq!(row.copy_text(), format!("[{}] {message}", kind.label()));
+                assert_eq!(row.to_string(), format!("[{}] {message}", kind.label()));
                 assert_eq!(row.message.as_ref(), message);
             }
         }
         let row = LogEntry::new("real-time", 0, 0, "logcat", Level::Info, "real log");
         let fields = row.log_fields().unwrap();
         assert_eq!(
-            (fields.pid, fields.tid, fields.level, fields.tag),
+            (fields.pid, fields.tid, fields.level, fields.tag.as_ref()),
             (0, 0, Level::Info, "logcat")
         );
-        assert!(row.copy_text().contains("    0     0 I"));
+        assert!(row.to_string().contains("    0     0 I"));
     }
 
     #[test]

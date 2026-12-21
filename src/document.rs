@@ -49,7 +49,7 @@ impl DocumentHeader {
         Self {
             kind: "document".into(),
             schema_version: SCHEMA_VERSION,
-            artifact_id: SessionId::new(),
+            artifact_id: SessionId::new_v4(),
             session_id,
             derived_from_artifact: None,
             source: Source {
@@ -68,7 +68,7 @@ impl DocumentHeader {
             || self.schema_version != SCHEMA_VERSION
             || self.artifact_id.is_nil()
             || self.session_id.is_nil()
-            || self.derived_from_artifact.is_some_and(SessionId::is_nil)
+            || self.derived_from_artifact.is_some_and(|id| id.is_nil())
             || self.source.kind != "adb"
             || self.source.device_serial.is_empty()
             || self.source.requested_buffers.is_empty()
@@ -393,7 +393,7 @@ pub fn write_snapshot(
     let mut line = Vec::new();
     doc.header.validate()?;
     doc.header.derived_from_artifact = Some(doc.header.artifact_id);
-    doc.header.artifact_id = SessionId::new();
+    doc.header.artifact_id = SessionId::new_v4();
     encode(&mut line, &doc.header)?;
     writer.write_all(&line)?;
     let entries = &doc.entries;

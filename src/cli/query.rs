@@ -94,7 +94,7 @@ impl Budget {
         let size = if n == usize::MAX { n } else { 256 };
         let mut row = json!({"seq":p.seq,"message":msg});
         if let Some(log) = e.log_fields() {
-            row["tag"] = preview(log.tag, size).into();
+            row["tag"] = preview(&log.tag, size).into();
             row["level"] = log.level.short().into();
             if log.tag.len() > size {
                 row["metadata_preview_truncated"] = true.into();
@@ -120,7 +120,7 @@ impl Budget {
                 "kind" => json!(e.kind),
                 "pid" => json!(e.log_fields().map(|f| f.pid)),
                 "tid" => json!(e.log_fields().map(|f| f.tid)),
-                "time" => json!(e.log_fields().map(|f| preview(f.time, size))),
+                "time" => json!(e.log_fields().map(|f| preview(&f.time, size))),
                 "observed_unix_ms" => json!(p.observed_unix_ms),
                 "segment" => p.segment.into(),
                 "attempt" => p.attempt.into(),

@@ -113,7 +113,7 @@ impl CiallogcatApp {
             .filter(|r| r["serial"] == s.serial);
         header.source.host_budgets = Some(json!({"memory_limit_mib":self.cfg.memory_limit_mib,
             "snapshot_bytes":s.budget.as_ref().map(|b|b.max_bytes)}));
-        let state = if self.live.ctrl.active_id().is_some() {
+        let state = if self.live.ctrl.active.is_some() {
             "active"
         } else {
             "stopped"
@@ -176,7 +176,7 @@ impl CiallogcatApp {
             match result {
                 Ok(Some(candidate)) => {
                     self.files.candidate = Some(candidate);
-                    if self.view.entries.is_empty() && self.live.ctrl.active_id().is_none() {
+                    if self.view.entries.is_empty() && self.live.ctrl.active.is_none() {
                         self.replace_view(false);
                     } else {
                         self.dialog = Some(Dialog::Replace);
@@ -196,7 +196,7 @@ impl CiallogcatApp {
         }
         if self.files.draining.is_some()
             && matches!(
-                self.live.ctrl.status(),
+                self.live.ctrl.status,
                 ciallogcat::capture_controller::Status::Failed(_)
             )
         {
@@ -205,7 +205,7 @@ impl CiallogcatApp {
             self.notice = Some(tr!(
                 "无法确认旧采集停止，未替换当前日志。请先处理采集错误。"
             ));
-        } else if self.live.ctrl.active_id().is_none()
+        } else if self.live.ctrl.active.is_none()
             && let Some(save) = self.files.draining.take()
         {
             if save {

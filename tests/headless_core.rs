@@ -186,7 +186,11 @@ fn public_filter_matches_expected_corpus_with_noop_wake() {
     }
     let entries = Arc::new(store.clone());
     store.drain_front(1);
-    store.set_process(0, Arc::from("unrelated.app"));
+    let mut next = LogEntry::new("", 1, 2, "Tag", Level::Warn, "request failed");
+    next.process = Some(Arc::from("unrelated.app"));
+    store.push(next);
+    assert_eq!(store[5].process_name(), "unrelated.app");
+    assert_eq!(entries[0].process_name(), "com.example.app");
     assert_eq!(entries.len(), 6, "filter snapshot stays immutable");
     let worker = Worker::new(WakeSignal::default(), scan);
     let cases = [

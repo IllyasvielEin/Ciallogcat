@@ -5,7 +5,7 @@ use super::*;
 use ciallogcat::{
     WakeSignal,
     adb::{BackendEvent, LogcatEvent},
-    capture_controller::{Command as Action, Controller, Intent, Status as Phase, Target},
+    capture_controller::{Controller, Intent, Status as Phase},
     document::{CaptureStatus, DocumentHeader, Summary},
     model::LogEntry,
     process_names::ProcessNames,
@@ -257,14 +257,7 @@ fn run(config: Config, status: &mut Status, sink: Box<dyn Write + Send>) -> Resu
     let mut failure = None;
     let mut stopping = None;
     let mut drain = "completed";
-    ctrl.request(
-        Intent::Capture(Target {
-            serial: config.serial.clone(),
-            buffers: config.buffers.clone(),
-        }),
-        false,
-        start,
-    );
+    ctrl.request(Intent::Capture, start);
 
     loop {
         let t = Instant::now();
@@ -279,12 +272,12 @@ fn run(config: Config, status: &mut Status, sink: Box<dyn Write + Send>) -> Resu
                 }
             }
         }
-        if let Phase::Failed(e) = ctrl.status() {
+        if let Phase::Failed(e) = &ctrl.status {
             failure.get_or_insert_with(|| error("adb_error", e, 4));
         }
         if stopping.is_none()
             && t >= deadline
-            && let Phase::Backoff { error: message, .. } = ctrl.status()
+            && let Phase::Backoff(_, message) = &ctrl.status
         {
             failure = Some(error("adb_error", message, 4));
         }
@@ -304,7 +297,7 @@ fn run(config: Config, status: &mut Status, sink: Box<dyn Write + Send>) -> Resu
                 stopping = Some(t);
                 status.reason = Some(trigger.into());
                 status.state = "stopping".into();
-                ctrl.request(Intent::Closed, false, t);
+                ctrl.request(Intent::Closed, t);
                 if let Some(flag) = &sampling {
                     flag.store(true, Ordering::Release);
                 }
@@ -337,14 +330,14 @@ fn run(config: Config, status: &mut Status, sink: Box<dyn Write + Send>) -> Resu
                 }
             }
         }
-        if let Some(Action::Start { id, target }) = ctrl.poll(t, true) {
+        if let Some(id) = ctrl.poll(t, true) {
             attempts += 1;
             session.begin_attempt().unwrap();
             names = ProcessNames::default();
             match adb::start_logcat_with_scope(
                 &config.adb,
-                &target.serial,
-                &target.buffers,
+                &config.serial,
+                &config.buffers,
                 id,
                 events.clone(),
                 WakeSignal::default(),
@@ -362,7 +355,7 @@ fn run(config: Config, status: &mut Status, sink: Box<dyn Write + Send>) -> Resu
             && sampling.is_none()
             && !config.scope.is_dump()
             && stopping.is_none()
-            && let Some(id) = ctrl.active_id()
+            && let Some(id) = ctrl.active
         {
             sampling = Some(adb::spawn_process_query(
                 config.adb.clone(),
@@ -382,7 +375,7 @@ fn run(config: Config, status: &mut Status, sink: Box<dyn Write + Send>) -> Resu
                 ..
             }) => {
                 sampling = None;
-                if Some(session_id) == ctrl.active_id() {
+                if Some(session_id) == ctrl.active {
                     names.update_ps(result.ok(), observed_from, observed_until);
                 }
                 continue;

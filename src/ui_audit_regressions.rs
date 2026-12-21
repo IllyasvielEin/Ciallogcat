@@ -52,5 +52,5 @@ fn details_reference_and_copy_use_current_record_identity() {
         json!(h.app.live.source.session.id())
     );
     h.label("复制");
-    assert_eq!(h.copied[1], h.app.view.entries[1].copy_text());
+    assert_eq!(h.copied[1], h.app.view.entries[1].to_string());
 }

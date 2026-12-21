@@ -11,7 +11,7 @@ fn copy_is_explicit_tracks_visible_selection_and_respects_text_focus() {
     assert_eq!(
         h.copied,
         [(0..2)
-            .map(|i| h.app.view.entries[i].copy_text())
+            .map(|i| h.app.view.entries[i].to_string())
             .collect::<Vec<_>>()
             .join("\n")]
     );
@@ -25,7 +25,7 @@ fn copy_is_explicit_tracks_visible_selection_and_respects_text_focus() {
     assert_eq!(h.copied.len(), 1);
     h.settle();
     h.key(Key::C, M::COMMAND);
-    assert_eq!(h.copied.last().unwrap(), &h.app.view.entries[1].copy_text());
+    assert_eq!(h.copied.last().unwrap(), &h.app.view.entries[1].to_string());
 }
 
 #[test]
@@ -64,5 +64,5 @@ fn copy_never_splits_an_oversized_message_or_selection() {
     assert!(build(vec![0], false).is_err());
     assert!(build(vec![1, 1], false).is_err());
     assert!(build(vec![1], true).is_err());
-    assert_eq!(build(vec![1], false).unwrap(), logs[1].copy_text());
+    assert_eq!(build(vec![1], false).unwrap(), logs[1].to_string());
 }

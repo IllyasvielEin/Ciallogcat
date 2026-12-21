@@ -203,7 +203,7 @@ impl Collector {
         }
     }
     pub fn feed(&mut self, e: &LogEntry, ordinal: u64) {
-        let Some(log) = e.log_fields().filter(|f| candidate(f.tag)) else {
+        let Some(log) = e.log_fields().filter(|f| candidate(&f.tag)) else {
             return;
         };
         let p = e.provenance.unwrap();
@@ -212,8 +212,9 @@ impl Collector {
                 self.close(i);
             }
         }
+        let tag = log.tag.as_ref();
         for s in e.message.lines().take(256).map(str::trim) {
-            let kind = match log.tag {
+            let kind = match tag {
                 "AndroidRuntime" if s.starts_with("FATAL EXCEPTION:") => "java_crash",
                 "libc" if s.starts_with("Fatal signal ") => "native_crash",
                 "DEBUG" if s.starts_with("*** *** ***") => "native_crash",
@@ -223,7 +224,7 @@ impl Collector {
             let previous = self
                 .open
                 .iter()
-                .rposition(|i| i.writer == log.pid && i.tag == log.tag);
+                .rposition(|i| i.writer == log.pid && i.tag == tag);
             if !kind.is_empty() {
                 if let Some(i) = previous {
                     self.close(i);
@@ -234,7 +235,7 @@ impl Collector {
                 let mut group = Incident {
                     kind,
                     writer: log.pid,
-                    tag: log.tag.into(),
+                    tag: tag.into(),
                     active: ordinal,
                     occurrences: 1,
                     first_seq: p.seq,
@@ -242,10 +243,10 @@ impl Collector {
                     first_observed_unix_ms: p.observed_unix_ms,
                     ..Default::default()
                 };
-                match log.tag {
+                match tag {
                     "AndroidRuntime" => {
                         group.thread = Some(text(&s["FATAL EXCEPTION:".len()..]));
-                        group.process = log.process.map(text);
+                        group.process = log.process.as_deref().map(text);
                         group.pids.push(log.pid);
                     }
                     "ActivityManager" => group.process = s[7..].split([' ', '(']).next().map(text),
@@ -257,7 +258,11 @@ impl Collector {
                                 .and_then(|n| n.parse().ok())
                                 .unwrap_or(log.pid),
                         );
-                        group.process = log.process.map(text).or_else(|| between(pid, "(", ")"));
+                        group.process = log
+                            .process
+                            .as_deref()
+                            .map(text)
+                            .or_else(|| between(pid, "(", ")"));
                         group.thread = s
                             .split_once(" in tid ")
                             .and_then(|(_, t)| between(t, "(", ")"));
@@ -268,7 +273,7 @@ impl Collector {
                 }
                 self.open.push(group);
             } else if let Some(mut i) = previous {
-                if log.tag == "DEBUG"
+                if tag == "DEBUG"
                     && let Some(pid) = s
                         .strip_prefix("pid: ")
                         .and_then(|v| v.split(',').next()?.parse::<u32>().ok())
@@ -294,7 +299,7 @@ impl Collector {
                 group.active = ordinal;
                 group.last_seq = p.seq;
                 group.line(s);
-                if log.tag == "ActivityManager" && s.starts_with("Reason: ") {
+                if tag == "ActivityManager" && s.starts_with("Reason: ") {
                     self.close(i);
                 }
             }

@@ -94,15 +94,7 @@ impl LogStore {
     }
 
     fn needs_chunk(&self) -> bool {
-        self.chunks.back().is_none_or(|chunk| {
-            chunk.entries.len()
-                + if self.chunks.len() == 1 {
-                    self.offset
-                } else {
-                    0
-                }
-                == CHUNK_SIZE
-        })
+        (self.offset + self.len).is_multiple_of(CHUNK_SIZE)
     }
 
     /// Includes new record storage capacity, in the same units as memory_bytes.
@@ -139,31 +131,6 @@ impl LogStore {
 
     pub fn iter(&self) -> impl Iterator<Item = &LogEntry> {
         self.chunks.iter().flat_map(|chunk| chunk.entries.iter())
-    }
-
-    pub fn set_process(&mut self, index: usize, process: Arc<str>) {
-        if index >= self.len || self[index].kind != crate::model::LogEntryKind::Log {
-            return;
-        }
-        let absolute = self.offset + index;
-        let chunk = absolute / CHUNK_SIZE;
-        let position = if chunk == 0 {
-            index
-        } else {
-            absolute % CHUNK_SIZE
-        };
-        let chunk = Arc::make_mut(&mut self.chunks[chunk]);
-        let entry = &mut chunk.entries[position];
-        let before = entry.payload_bytes();
-        if entry.is_unresolved_process() {
-            chunk.unresolved -= 1;
-            self.unresolved -= 1;
-        }
-        entry.process = Some(process);
-        entry.process_source = None;
-        let after = entry.payload_bytes();
-        self.bytes = self.bytes - before + after;
-        chunk.payload_bytes = chunk.payload_bytes - before + after;
     }
 
     fn drop_front_chunk(&mut self) -> usize {
@@ -331,7 +298,7 @@ mod tests {
     }
 
     #[test]
-    fn snapshots_survive_append_resolution_and_repeated_trimming() {
+    fn snapshots_survive_append_and_repeated_trimming() {
         let mut store = LogStore::default();
         for index in 0..2500 {
             store.push(LogEntry::new(
@@ -345,7 +312,7 @@ mod tests {
         }
         let snapshot = store.clone();
         store.drain_front(1500);
-        store.set_process(0, Arc::from("resolved"));
+        assert!(store[0].process.is_none());
         for index in 2500..4000 {
             store.push(LogEntry::marker(index.to_string()));
         }
@@ -361,7 +328,7 @@ mod tests {
         assert!(store.is_empty());
         store.push(LogEntry::marker("new"));
         assert_eq!(store[0].message.as_ref(), "new");
-        store.set_process(1, Arc::from("ignored"));
+        assert_eq!(store.len(), 1);
     }
     #[test]
     fn trimming_shared_whole_chunks_never_clones_discarded_rows() {
@@ -392,20 +359,14 @@ mod tests {
     #[test]
     fn cached_chunk_counts_match_full_recount_after_resolution_and_trim() {
         let mut store = LogStore::default();
-        for _ in 0..2500 {
-            store.push(LogEntry::new(
-                "",
-                1,
-                1,
-                "Tag",
-                crate::model::Level::Info,
-                "x",
-            ));
+        for index in 0..2500 {
+            let mut row = LogEntry::new("", 1, 1, "Tag", crate::model::Level::Info, "x");
+            if index % 3 == 0 {
+                row.process = Some("resolved".into());
+            }
+            store.push(row);
         }
         let snapshot = store.clone();
-        for index in (0..2500).step_by(3) {
-            store.set_process(index, Arc::from("resolved"));
-        }
         store.drain_front(1041);
         store.trim_to_bytes(store.memory_bytes() - 15000);
         assert_eq!(
@@ -420,7 +381,7 @@ mod tests {
             store.iter().map(LogEntry::payload_bytes).sum::<usize>()
                 + store.chunks.len() * CHUNK_BYTES
         );
-        assert_eq!(snapshot.unresolved_count(), 2500);
+        assert_eq!(snapshot.unresolved_count(), 1666);
     }
 
     #[test]
@@ -437,14 +398,12 @@ mod tests {
             "crash",
         ));
         assert_eq!(store.unresolved_count(), 1);
-        store.set_process(0, Arc::from("must not assign structural rows"));
-        store.set_process(1, Arc::from("must not assign undecodable rows"));
+        assert!(store[0].log_fields().is_none() && store[1].log_fields().is_none());
         assert!(store[0].process.is_none() && store[1].process.is_none());
         assert_eq!(store.unresolved_count(), 1);
         store.drain_front(2);
         assert_eq!(store.unresolved_count(), 1);
-        store.set_process(0, Arc::from("sample"));
-        assert_eq!(store.unresolved_count(), 0);
+        assert!(store[0].is_unresolved_process());
         store.drain_front(1);
         assert_eq!(store.unresolved_count(), 0);
     }

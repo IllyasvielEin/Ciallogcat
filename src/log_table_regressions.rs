@@ -53,7 +53,7 @@ fn full_width_rows_handle_pointer_ranges_toggles_and_context_menu_copy() {
     assert!(h.copied[0].contains("line 1") && h.copied[0].ends_with("line 3"));
     h.click(h.pos("log line 4"), Button::Secondary, M::NONE);
     h.label("复制完整日志");
-    assert_eq!(h.copied[1], h.app.view.entries[4].copy_text());
+    assert_eq!(h.copied[1], h.app.view.entries[4].to_string());
     h.click(h.pos("log line 4"), Button::Secondary, M::NONE);
     h.label("仅看此进程");
     assert_eq!(h.app.cfg.filter.package, "com.example.app:remote");

@@ -102,7 +102,7 @@ fn invalid_structure_and_fabricated_metadata_fail_the_entire_load() {
         .collect();
     for (row, key, value) in [
         (0, "schema_version", json!(1)),
-        (0, "session_id", json!(SessionId::new())),
+        (0, "session_id", json!(SessionId::new_v4())),
         (0, "type", json!("entry")),
         (1, "pid", json!(0)),
         (1, "event_kind", Value::Null),
@@ -114,7 +114,7 @@ fn invalid_structure_and_fabricated_metadata_fail_the_entire_load() {
         (3, "process", json!({"name":"unexpected"})),
         (4, "record_count", json!(2)),
         (4, "first_seq", json!(1)),
-        (4, "artifact_id", json!(SessionId::new())),
+        (4, "artifact_id", json!(SessionId::new_v4())),
         (4, "finalized", json!(false)),
         (4, "scope", json!({})),
     ] {

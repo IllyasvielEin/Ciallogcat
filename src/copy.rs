@@ -15,7 +15,8 @@ pub fn build((entries, indices, language): Request, cancel: &AtomicBool) -> Resu
         if !text.is_empty() {
             text.push('\n');
         }
-        row.append_copy_text(&mut text);
+        use std::fmt::Write;
+        write!(text, "{row}").unwrap();
         if text.len() > MAX_BYTES {
             return Err(tr!(
                 "所选日志至少需要 %{minimum} 字节，超过剪贴板上限 %{limit} 字节。请减少选择的行数。",

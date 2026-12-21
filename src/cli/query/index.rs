@@ -89,8 +89,11 @@ impl Writer {
             add(format!("l{}", f.level.short()));
             add(format!("p{}", f.pid));
             add(format!("t{}", f.tag));
-            add(f.process.map_or_else(|| "?".into(), |s| format!("a{s}")));
-            if crashes::candidate(f.tag) {
+            add(f
+                .process
+                .as_ref()
+                .map_or_else(|| "?".into(), |s| format!("a{s}")));
+            if crashes::candidate(&f.tag) {
                 add("c".into());
             }
         }

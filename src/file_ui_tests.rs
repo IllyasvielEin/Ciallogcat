@@ -6,7 +6,7 @@ impl Directory {
     fn new() -> Self {
         let path = std::env::temp_dir().join(format!(
             "ciallogcat-file-ui-{}",
-            ciallogcat::session::SessionId::new()
+            ciallogcat::session::SessionId::new_v4()
         ));
         fs::create_dir(&path).unwrap();
         Self(path)

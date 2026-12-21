@@ -44,7 +44,7 @@ mod tests {
     impl TestDirectory {
         fn new() -> Self {
             let path =
-                std::env::temp_dir().join(format!("ciallogcat-save-test-{}", SessionId::new()));
+                std::env::temp_dir().join(format!("ciallogcat-save-test-{}", SessionId::new_v4()));
             fs::create_dir(&path).unwrap();
             Self(path)
         }

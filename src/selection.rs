@@ -98,7 +98,8 @@ impl RowSelection {
             if !text.is_empty() {
                 text.push('\n');
             }
-            entries[index].append_copy_text(&mut text);
+            use std::fmt::Write;
+            write!(text, "{}", entries[index]).unwrap();
         }
         text
     }
@@ -129,13 +130,13 @@ mod tests {
         selection.select(&[0, 2, 3], 0, false, true);
         assert_eq!(
             selection.copy_text(&entries),
-            format!("{}\n{}", entries[0].copy_text(), entries[3].copy_text())
+            format!("{}\n{}", entries[0], entries[3])
         );
         selection.select(&[0, 2, 3], 3, false, true);
-        assert_eq!(selection.copy_text(&entries), entries[0].copy_text());
+        assert_eq!(selection.copy_text(&entries), entries[0].to_string());
         selection.select_all(&[0, 2, 3]);
         selection.retain(&[2]);
-        assert_eq!(selection.copy_text(&entries), entries[2].copy_text());
+        assert_eq!(selection.copy_text(&entries), entries[2].to_string());
         assert_eq!(selection.anchor, None);
         selection.clear();
         assert!(selection.is_empty());
@@ -169,7 +170,7 @@ mod tests {
                 entry.tag,
                 entry.message
             );
-            assert_eq!(entry.copy_text(), original);
+            assert_eq!(entry.to_string(), original);
             expected.push(original);
             entries.push(entry);
         }

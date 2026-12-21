@@ -74,7 +74,7 @@ impl View {
         Self {
             entries: LogStore::default(),
             base: 0,
-            epoch: SessionId::new(),
+            epoch: SessionId::new_v4(),
             matches: vec![],
             selection: Default::default(),
             selected: None,
@@ -110,7 +110,7 @@ impl View {
     }
     pub fn reset(&mut self, entries: LogStore, live: bool) {
         self.entries = entries;
-        self.epoch = SessionId::new();
+        self.epoch = SessionId::new_v4();
         self.base = 0;
         self.next = 0;
         self.matches.clear();

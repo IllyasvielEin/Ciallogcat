@@ -328,7 +328,7 @@ impl CiallogcatApp {
         }
         self.live.device = Some(serial);
         self.live.packages();
-        self.live.start(&self.cfg);
+        self.live.start();
     }
     fn choose(&mut self, serial: String) {
         if self.files.busy() {
@@ -356,7 +356,7 @@ impl CiallogcatApp {
         use Action::*;
         match a {
             Toggle if self.live.requested() => self.live.request(Intent::Paused),
-            Toggle => self.live.start(&self.cfg),
+            Toggle => self.live.start(),
             Disconnect => self.live.request(Intent::Closed),
             Refresh => {
                 if self.cfg.adb_path.is_empty() {
@@ -593,7 +593,7 @@ impl CiallogcatApp {
                             egui::Button::new(if active {
                                 tr!("暂停采集")
                             } else if matches!(
-                                self.live.ctrl.status(),
+                                self.live.ctrl.status,
                                 ciallogcat::capture_controller::Status::Failed(_)
                             ) {
                                 tr!("重试采集")
@@ -767,7 +767,7 @@ impl CiallogcatApp {
             };
             self.live.refresh();
             if self.live.requested() {
-                self.live.start(&self.cfg);
+                self.live.start();
             }
             self.dirty();
             ui.close();

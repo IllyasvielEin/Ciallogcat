@@ -143,7 +143,7 @@ impl SnapshotBudget {
 
 use adb::{BackendEvent, DeviceInfo, LogcatEvent};
 use ciallogcat::{
-    capture_controller::{Command, Controller, Intent, Status, Target},
+    capture_controller::{Controller, Intent, Status},
     capture_facts::CaptureFacts,
     process_names::ProcessNames,
     session::Session,
@@ -215,26 +215,23 @@ impl Live {
             .any(|d| Some(&d.serial) == self.device.as_ref() && d.available())
     }
     pub fn requested(&self) -> bool {
-        matches!(self.ctrl.intent(), Intent::Capture(_))
-            && !matches!(self.ctrl.status(), Status::Failed(_))
+        self.ctrl.intent == Intent::Capture && !matches!(&self.ctrl.status, Status::Failed(_))
     }
     pub fn label(&self) -> String {
-        match self.ctrl.status() {
-            Status::Closed if self.adb.is_none() => tr!("未找到 ADB"),
-            Status::Closed | Status::Waiting => tr!("等待设备"),
-            Status::Paused => tr!("已暂停采集"),
+        match &self.ctrl.status {
+            Status::Idle if self.ctrl.intent == Intent::Paused => tr!("已暂停采集"),
+            Status::Idle if self.adb.is_none() => tr!("未找到 ADB"),
+            Status::Idle => tr!("等待设备"),
             Status::Starting => tr!("正在启动 Logcat"),
-            Status::Running => tr!("实时 Logcat"),
-            Status::Stopping => tr!("正在停止并接收剩余日志"),
-            Status::Backoff {
-                deadline, retry, ..
-            } => tr!(
+            Status::Running(_) => tr!("实时 Logcat"),
+            Status::Stopping(_) => tr!("正在停止并接收剩余日志"),
+            Status::Backoff(deadline, _) => tr!(
                 "%{seconds}s 后重连 %{retry}/3",
                 seconds = deadline
                     .saturating_duration_since(Instant::now())
                     .as_secs_f32()
                     .ceil(),
-                retry = retry
+                retry = self.ctrl.retry
             ),
             Status::Failed(e) => i18n::localize_message(e),
         }
@@ -260,7 +257,7 @@ impl Live {
     }
     pub fn request(&mut self, intent: Intent) {
         let closing = matches!(intent, Intent::Closed);
-        if let Some(Command::Stop { .. }) = self.ctrl.request(intent, true, Instant::now()) {
+        if self.ctrl.request(intent, Instant::now()) {
             self.source
                 .facts
                 .stop_requested("user", self.source.session.last_seq());
@@ -277,20 +274,17 @@ impl Live {
         }
         self.wake.notify();
     }
-    pub fn start(&mut self, cfg: &AppConfig) {
-        if let Some(serial) = self.device.clone() {
+    pub fn start(&mut self) {
+        if self.device.is_some() {
             self.new_request = true;
-            self.request(Intent::Capture(Target {
-                serial,
-                buffers: cfg.buffers.clone(),
-            }));
+            self.request(Intent::Capture);
         }
     }
-    fn launch(&mut self, id: u64, target: Target, cfg: &AppConfig, retained: usize) {
+    fn launch(&mut self, id: u64, cfg: &AppConfig, retained: usize) {
         let source = &mut self.source;
         self.owner = Some(source.session.id());
         source.scope = cfg.capture_scope.clone();
-        source.buffers = target.buffers;
+        source.buffers.clone_from(&cfg.buffers);
         if std::mem::take(&mut self.new_request) {
             source.budget = source
                 .scope
@@ -316,7 +310,7 @@ impl Live {
         );
         match adb::start_logcat_with_scope(
             self.adb.as_ref().unwrap(),
-            &target.serial,
+            &source.serial,
             &source.buffers,
             id,
             self.tx.clone(),
@@ -331,7 +325,7 @@ impl Live {
         }
     }
     fn log(&mut self, id: u64, event: LogcatEvent, view: &mut View) {
-        if self.ctrl.active_id() != Some(id) {
+        if self.ctrl.active != Some(id) {
             return;
         }
         let now = Instant::now();
@@ -389,8 +383,7 @@ impl Live {
                     view.entries.push(e);
                 } else {
                     s.facts.fault(seq);
-                    self.ctrl
-                        .halt(tr!("无法分配唯一日志身份，采集已停止。"), now);
+                    self.ctrl.status = Status::Failed(tr!("无法分配唯一日志身份，采集已停止。"));
                     if let Some(h) = &mut self.handle {
                         h.stop();
                     }
@@ -424,7 +417,7 @@ impl Live {
             } => {
                 self.sampling = None;
                 let s = &mut self.source;
-                if self.ctrl.active_id() != Some(session_id)
+                if self.ctrl.active != Some(session_id)
                     || self.owner != Some(s.session.id())
                     || self.ctrl.is_stopping()
                 {
@@ -461,10 +454,8 @@ impl Live {
         if !self.querying && self.adb.is_some() {
             wake(self.discover);
         }
-        if let Some(Command::Start { id, target }) =
-            self.ctrl.poll(now, self.available() && self.adb.is_some())
-        {
-            self.launch(id, target, cfg, view.entries.memory_bytes());
+        if let Some(id) = self.ctrl.poll(now, self.available() && self.adb.is_some()) {
+            self.launch(id, cfg, view.entries.memory_bytes());
         }
         if let Some(t) = self.ctrl.next_deadline(now) {
             wake(t);
@@ -472,7 +463,7 @@ impl Live {
         if self.ctrl.is_stopping() || self.owner != Some(self.source.session.id()) {
             return;
         }
-        if let Some(id) = self.ctrl.active_id() {
+        if let Some(id) = self.ctrl.active {
             if let Some(b) = &mut self.source.budget {
                 b.check_time(now);
                 if let Some(reason) = b.stop_reason {
@@ -561,8 +552,8 @@ mod tests {
         live.source.serial = "dev".into();
         live.source.buffers = LogBuffer::defaults();
         live.device = Some("dev".into());
-        live.start(&h.app.cfg);
-        let Some(Command::Start { id, .. }) = live.ctrl.poll(Instant::now(), true) else {
+        live.start();
+        let Some(id) = live.ctrl.poll(Instant::now(), true) else {
             panic!()
         };
         live.owner = Some(live.source.session.id());
@@ -610,7 +601,7 @@ mod tests {
         live.log(second, row("from previous device"), v);
         live.log(second, ended(), v);
         assert!(v.entries.is_empty());
-        assert!(live.ctrl.active_id().is_none());
+        assert!(live.ctrl.active.is_none());
         assert_eq!(live.source.session.last_seq(), 0);
     }
     #[test]
@@ -644,6 +635,6 @@ mod tests {
         assert!(v.entries[4].process.is_none());
         live.log(id, ended(), v);
         assert!(!live.requested());
-        assert!(live.ctrl.active_id().is_none());
+        assert!(live.ctrl.active.is_none());
     }
 }

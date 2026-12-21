@@ -246,11 +246,11 @@ impl CiallogcatApp {
                             String::new()
                         };
                         let fields = [
-                            log.map_or("", |f| preview(f.time)),
+                            log.map_or("", |f| preview(&f.time)),
                             log.map_or("", |f| f.level.short()),
                             &ids,
                             log.map_or("", |f| preview(f.process_name())),
-                            log.map_or("", |f| preview(f.tag)),
+                            log.map_or("", |f| preview(&f.tag)),
                             msg,
                         ];
                         let mut response = None;

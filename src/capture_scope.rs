@@ -8,7 +8,7 @@ use crate::model::LogBuffer;
 
 /// Logcat's count is a positive signed 32-bit integer, not a host record budget.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(try_from = "u32", into = "u32")]
+#[serde(try_from = "u32")]
 pub struct RecordCount(u32);
 
 impl TryFrom<u32> for RecordCount {
@@ -42,17 +42,12 @@ impl FromStr for RecordCount {
 /// An exact device-time argument, never interpreted in the host timezone.
 /// Unix seconds require a decimal point so logcat cannot treat them as a count.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
+#[serde(try_from = "String")]
 pub struct DeviceTime(String);
 
 impl DeviceTime {
     pub fn as_str(&self) -> &str {
         &self.0
-    }
-}
-impl From<DeviceTime> for String {
-    fn from(value: DeviceTime) -> Self {
-        value.0
     }
 }
 impl TryFrom<String> for DeviceTime {
@@ -64,7 +59,7 @@ impl TryFrom<String> for DeviceTime {
 impl FromStr for DeviceTime {
     type Err = String;
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        let invalid="expected MM-DD HH:MM:SS.fraction, YYYY-MM-DD HH:MM:SS.fraction or Unix SECONDS.fraction".to_string();
+        let invalid = "expected MM-DD HH:MM:SS.fraction, YYYY-MM-DD HH:MM:SS.fraction or Unix SECONDS.fraction";
         let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
         if value.len() <= 29
             && let Some((whole, frac)) = value.split_once('.')
@@ -89,7 +84,7 @@ impl FromStr for DeviceTime {
                 return Ok(Self(value.to_owned()));
             }
         }
-        Err(invalid)
+        Err(invalid.into())
     }
 }
 
