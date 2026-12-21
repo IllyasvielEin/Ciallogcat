@@ -8,6 +8,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc::SyncSender,
 };
+use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::WakeSignal;
@@ -117,18 +118,17 @@ pub struct QueuedLogEntry {
     _permit: QueuePermit,
 }
 impl QueuedLogEntry {
-    /// Host receive time, recorded before byte-budget or event-queue waiting.
-    /// This does not establish the device time at which the log was produced.
-    pub fn received_at(&self) -> Instant {
-        self.received_at
+    /// Both clocks were sampled before any queue wait. Apply only process
+    /// observations that were available by that host receipt time.
+    pub fn attributed(
+        mut self,
+        names: &mut crate::process_names::ProcessNames,
+        live: bool,
+    ) -> (LogEntry, Option<u64>) {
+        names.observe(&self.entry);
+        names.attribute(&mut self.entry, self.received_at, live);
+        (self.entry, self.received_unix_ms)
     }
-
-    /// Host wall-clock observation sampled before queue/backpressure waiting.
-    /// None means the clock cannot be represented as Unix milliseconds.
-    pub fn received_unix_ms(&self) -> Option<u64> {
-        self.received_unix_ms
-    }
-
     pub fn into_inner(self) -> LogEntry {
         self.entry
     }
@@ -150,21 +150,11 @@ impl From<LogEntry> for QueuedLogEntry {
     }
 }
 
-pub struct LogcatHandle {
-    child: Arc<Mutex<Child>>,
-    stopped: Arc<AtomicBool>,
-}
+pub struct LogcatHandle(Arc<AtomicBool>);
 
 impl LogcatHandle {
     pub fn stop(&mut self) {
-        if self.stopped.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        if let Ok(mut child) = self.child.lock()
-            && !matches!(child.try_wait(), Ok(Some(_)))
-        {
-            let _ = child.kill();
-        }
+        self.0.store(true, Ordering::Release);
     }
 }
 
@@ -229,7 +219,7 @@ fn spawn_query(
     wake: WakeSignal,
     query: impl FnOnce() -> BackendEvent + Send + 'static,
 ) {
-    std::thread::spawn(move || {
+    thread::spawn(move || {
         let _ = tx.send(query());
         wake.notify();
     });
@@ -255,31 +245,20 @@ pub fn spawn_package_query(
         BackendEvent::Packages { serial, result }
     });
 }
-pub fn spawn_process_query(
-    adb: PathBuf,
-    serial: String,
-    session_id: u64,
-    tx: SyncSender<BackendEvent>,
-    wake: WakeSignal,
-) -> Arc<AtomicBool> {
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let stop = cancelled.clone();
-    spawn_query(tx, wake, move || {
-        let observed_from = Instant::now();
-        let ps = |args: &[&str]| run_adb_cancel(&adb, args, &stop).map(|s| parse_processes(&s));
-        let result = match ps(&["-s", &serial, "shell", "ps", "-A", "-o", "PID,NAME"]) {
-            Ok(m) if !m.is_empty() => Ok(m),
-            _ => ps(&["-s", &serial, "shell", "ps", "-A"]),
-        };
-        BackendEvent::Processes {
-            serial,
-            session_id,
-            observed_from,
-            observed_until: Instant::now(),
-            result,
-        }
-    });
-    cancelled
+fn processes(adb: &Path, serial: &str, session_id: u64, stop: &AtomicBool) -> BackendEvent {
+    let observed_from = Instant::now();
+    let ps = |args: &[&str]| run_adb_cancel(adb, args, stop).map(|s| parse_processes(&s));
+    let result = match ps(&["-s", serial, "shell", "ps", "-A", "-o", "PID,NAME"]) {
+        Ok(m) if !m.is_empty() => Ok(m),
+        _ => ps(&["-s", serial, "shell", "ps", "-A"]),
+    };
+    BackendEvent::Processes {
+        serial: serial.to_owned(),
+        session_id,
+        observed_from,
+        observed_until: Instant::now(),
+        result,
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -291,7 +270,11 @@ fn start_logcat(
     tx: SyncSender<BackendEvent>,
     wake: WakeSignal,
 ) -> Result<LogcatHandle, String> {
-    start_logcat_with_scope(adb, serial, buffers, id, tx, wake, &CaptureScope::default())
+    let child = adb_command(adb)
+        .args(logcat_args(serial, buffers))
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    Ok(stream(child, id, tx, wake, None))
 }
 
 /// Reap independently of blocked readers. Only publish Exited after both
@@ -305,18 +288,40 @@ pub fn start_logcat_with_scope(
     wake: WakeSignal,
     scope: &CaptureScope,
 ) -> Result<LogcatHandle, String> {
-    let mut child = adb_command(adb)
+    let child = adb_command(adb)
         .args(scoped_logcat_args(serial, buffers, scope))
         .spawn()
         .map_err(|e| format!("failed to start adb logcat: {e}"))?;
+    let sampler = (!scope.is_dump()).then(|| (adb.to_owned(), serial.to_owned()));
+    Ok(stream(child, session_id, tx, wake, sampler))
+}
+
+fn stream(
+    mut child: Child,
+    session_id: u64,
+    tx: SyncSender<BackendEvent>,
+    wake: WakeSignal,
+    sampler: Option<(PathBuf, String)>,
+) -> LogcatHandle {
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
-    let child = Arc::new(Mutex::new(child));
     let stopped = Arc::new(AtomicBool::new(false));
-    let handle = LogcatHandle {
-        child: child.clone(),
-        stopped: stopped.clone(),
-    };
+    let handle = LogcatHandle(stopped.clone());
+    let observer = sampler.map(|(adb, serial)| {
+        let (tx, wake, stop) = (tx.clone(), wake.clone(), stopped.clone());
+        thread::spawn(move || {
+            while !stop.load(Ordering::Acquire) {
+                if tx
+                    .send(processes(&adb, &serial, session_id, &stop))
+                    .is_err()
+                {
+                    break;
+                }
+                wake.notify();
+                thread::park_timeout(Duration::from_millis(750));
+            }
+        })
+    });
     let send = move |event| {
         let _ = tx.send(BackendEvent::Logcat { session_id, event });
     };
@@ -324,7 +329,7 @@ pub fn start_logcat_with_scope(
     let errors = send.clone();
     let entry_wake = wake.coalesced(Duration::from_millis(16));
     let error_wake = wake.clone();
-    let out = std::thread::spawn(move || {
+    let out = thread::spawn(move || {
         output(LogcatEvent::Started);
         entry_wake.notify();
         read_logcat_stream(BufReader::with_capacity(65536, stdout), |row| {
@@ -332,35 +337,37 @@ pub fn start_logcat_with_scope(
             entry_wake.notify();
         })
     });
-    let err = std::thread::spawn(move || {
+    let err = thread::spawn(move || {
         read_logcat_stderr(BufReader::new(stderr), |s| {
             errors(LogcatEvent::Stderr(s));
             error_wake.notify();
         })
     });
-    std::thread::spawn(move || {
+    thread::spawn(move || {
         let mut closed = None;
         let mut error = None;
         let code = loop {
-            {
-                let mut c = child.lock().unwrap();
-                match c.try_wait() {
-                    Ok(Some(status)) => break status.code(),
-                    Err(e) => error = Some(e.to_string()),
-                    _ => (),
-                }
-                if out.is_finished()
-                    && closed.get_or_insert_with(Instant::now).elapsed()
-                        > Duration::from_millis(250)
-                {
-                    error = Some("Logcat output ended unexpectedly".into());
-                }
-                if error.is_some() || stopped.load(Ordering::Acquire) {
-                    let _ = c.kill();
-                }
+            match child.try_wait() {
+                Ok(Some(status)) => break status.code(),
+                Err(e) => error = Some(e.to_string()),
+                _ => (),
             }
-            std::thread::sleep(Duration::from_millis(10));
+            if out.is_finished()
+                && closed.get_or_insert_with(Instant::now).elapsed() > Duration::from_millis(250)
+            {
+                error = Some("Logcat output ended unexpectedly".into());
+            }
+            if error.is_some() || stopped.load(Ordering::Acquire) {
+                let _ = child.kill();
+                break child.wait().ok().and_then(|s| s.code());
+            }
+            thread::sleep(Duration::from_millis(10));
         };
+        stopped.store(true, Ordering::Release);
+        if let Some(ps) = observer {
+            ps.thread().unpark();
+            let _ = ps.join();
+        }
         for reader in [out, err] {
             if let Err(e) = reader
                 .join()
@@ -372,7 +379,7 @@ pub fn start_logcat_with_scope(
         send(LogcatEvent::Exited { code, error });
         wake.notify();
     });
-    Ok(handle)
+    handle
 }
 #[cfg(test)]
 fn logcat_args(serial: &str, buffers: &[LogBuffer]) -> Vec<String> {
@@ -417,10 +424,7 @@ fn read_logcat_stderr(reader: impl BufRead, mut on_line: impl FnMut(String)) -> 
         let decoded = String::from_utf8_lossy(line);
         // Replacement characters can expand invalid UTF-8. Bound decoded bytes
         // too, and pre-size the final string so the suffix cannot double capacity.
-        let mut end = decoded.len().min(MAX_STDERR_LINE_BYTES);
-        while !decoded.is_char_boundary(end) {
-            end -= 1;
-        }
+        let end = decoded.floor_char_boundary(MAX_STDERR_LINE_BYTES);
         truncated |= end < decoded.len();
         let suffix = if truncated {
             STDERR_TRUNCATION_NOTICE
@@ -692,7 +696,7 @@ mod tests {
                 bytes: 123,
             },
         };
-        assert_eq!(entry.received_unix_ms(), Some(1234));
+        assert_eq!(entry.received_unix_ms, Some(1234));
         let log = entry.into_inner();
         assert_eq!(*budget.used.lock().unwrap(), 0);
         assert_eq!(log.message.as_ref(), "data");
@@ -704,7 +708,7 @@ mod tests {
         let full = budget.reserve(QUEUE_BYTES);
         let producer_budget = Arc::clone(&budget);
         let (tx, rx) = std::sync::mpsc::channel();
-        let producer = std::thread::spawn(move || {
+        let producer = thread::spawn(move || {
             let permit = producer_budget.reserve(1);
             tx.send(permit).unwrap();
         });
@@ -831,31 +835,31 @@ mod tests {
 
     #[test]
     fn stopping_logcat_process_is_fast_and_idempotent() {
-        #[cfg(target_os = "windows")]
+        #[cfg(windows)]
         let child = adb_command(Path::new("ping.exe"))
             .args(["-t", "127.0.0.1"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        #[cfg(not(target_os = "windows"))]
-        let child = Command::new("sleep")
-            .arg("30")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-
-        let child = Arc::new(Mutex::new(child));
-        let mut handle = LogcatHandle {
-            child: Arc::clone(&child),
-            stopped: Arc::new(AtomicBool::new(false)),
-        };
-        let started = std::time::Instant::now();
+        #[cfg(not(windows))]
+        let child = adb_command(Path::new("sleep")).arg("30").spawn().unwrap();
+        let (tx, rx) = std::sync::mpsc::sync_channel(16);
+        let mut handle = stream(child, 1, tx, WakeSignal::default(), None);
+        let started = Instant::now();
         handle.stop();
         handle.stop();
-        assert!(started.elapsed() < std::time::Duration::from_secs(1));
-        child.lock().unwrap().wait().unwrap();
+        loop {
+            let event = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            if matches!(
+                event,
+                BackendEvent::Logcat {
+                    event: LogcatEvent::Exited { .. },
+                    ..
+                }
+            ) {
+                break;
+            }
+        }
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[cfg(target_os = "linux")]

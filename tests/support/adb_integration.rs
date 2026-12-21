@@ -276,20 +276,13 @@ fn queries(adb: &Path, scenario: &str) {
     } else {
         assert_eq!(result.unwrap(), ["com.example.alpha", "com.example.zeta"]);
     }
-    spawn_process_query(
-        adb.to_owned(),
-        "TEST-USB".into(),
-        7,
-        tx,
-        WakeSignal::default(),
-    );
     let BackendEvent::Processes {
         serial,
         session_id,
         observed_from,
         observed_until,
         result,
-    } = receive(&rx)
+    } = processes(adb, "TEST-USB", 7, &AtomicBool::new(false))
     else {
         panic!("wrong process event")
     };

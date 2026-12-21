@@ -171,8 +171,6 @@ pub struct Live {
     rx: mpsc::Receiver<BackendEvent>,
     wake: WakeSignal,
     discover: Instant,
-    sample: Instant,
-    sampling: Option<Arc<AtomicBool>>,
     handle: Option<adb::LogcatHandle>,
     owner: Option<SessionId>,
     new_request: bool,
@@ -195,8 +193,6 @@ impl Live {
             rx,
             wake,
             discover: Instant::now(),
-            sample: Instant::now(),
-            sampling: None,
             handle: None,
             owner: None,
             new_request: false,
@@ -256,9 +252,6 @@ impl Live {
                 .stop_requested("user", self.source.session.last_seq());
             if let Some(h) = &mut self.handle {
                 h.stop();
-            }
-            if let Some(flag) = &self.sampling {
-                flag.store(true, Ordering::Release);
             }
         }
         if closing {
@@ -360,11 +353,7 @@ impl Live {
             }
             LogcatEvent::Stderr(message) => s.diagnostic = Some(message),
             LogcatEvent::Entry(row) => {
-                let (at, ms) = (row.received_at(), row.received_unix_ms());
-                let mut e = row.into_inner();
-                s.names.observe(&e);
-                s.names
-                    .attribute(&mut e, at, s.scope == CaptureScope::default());
+                let (mut e, ms) = row.attributed(&mut s.names, s.scope == CaptureScope::default());
                 if let Some(b) = &mut s.budget
                     && !b.admit(view.entries.next_push_memory_bytes(&e), now)
                 {
@@ -408,7 +397,6 @@ impl Live {
                 observed_until,
                 ..
             } => {
-                self.sampling = None;
                 let s = &mut self.source;
                 if self.ctrl.active != Some(session_id)
                     || self.owner != Some(s.session.id())
@@ -456,40 +444,26 @@ impl Live {
         if self.ctrl.is_stopping() || self.owner != Some(self.source.session.id()) {
             return;
         }
-        if let Some(id) = self.ctrl.active {
-            if let Some(b) = &mut self.source.budget {
-                b.check_time(now);
-                if let Some(reason) = b.stop_reason {
-                    self.source
-                        .facts
-                        .stop_requested(reason, self.source.session.last_seq());
-                    self.request(Intent::Paused);
-                    let label = match reason {
-                        "snapshot_record_limit" => "100,000 条上限",
-                        "snapshot_duration_limit" => "15 秒期限",
-                        _ => "日志内存预算上限",
-                    };
-                    self.error = Some(tr!(
-                        "快照达到%{limit}，正在停止并接收剩余诊断。",
-                        limit = tr!(label)
-                    ));
-                } else {
-                    wake(b.deadline);
-                }
-            } else if self.sampling.is_none()
-                && let Some(adb) = &self.adb
-            {
-                if now >= self.sample {
-                    self.sample = now + Duration::from_millis(750);
-                    self.sampling = Some(adb::spawn_process_query(
-                        adb.clone(),
-                        self.source.serial.clone(),
-                        id,
-                        self.tx.clone(),
-                        self.wake.clone(),
-                    ));
-                }
-                wake(self.sample);
+        if self.ctrl.active.is_some()
+            && let Some(b) = &mut self.source.budget
+        {
+            b.check_time(now);
+            if let Some(reason) = b.stop_reason {
+                self.source
+                    .facts
+                    .stop_requested(reason, self.source.session.last_seq());
+                self.request(Intent::Paused);
+                let label = match reason {
+                    "snapshot_record_limit" => "100,000 条上限",
+                    "snapshot_duration_limit" => "15 秒期限",
+                    _ => "日志内存预算上限",
+                };
+                self.error = Some(tr!(
+                    "快照达到%{limit}，正在停止并接收剩余诊断。",
+                    limit = tr!(label)
+                ));
+            } else {
+                wake(b.deadline);
             }
         }
     }

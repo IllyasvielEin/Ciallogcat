@@ -249,8 +249,6 @@ fn run(config: Config, status: &mut Status, sink: Box<dyn Write + Send>) -> Resu
     let mut handle: Option<adb::LogcatHandle> = None;
     let mut names = ProcessNames::default();
     let start = Instant::now();
-    let mut sample = start;
-    let mut sampling: Option<Arc<AtomicBool>> = None;
     let deadline = start + Duration::from_secs(config.duration_secs);
     let mut pulse = start;
     let mut attempts = 0;
@@ -298,16 +296,13 @@ fn run(config: Config, status: &mut Status, sink: Box<dyn Write + Send>) -> Resu
                 status.reason = Some(trigger.into());
                 status.state = "stopping".into();
                 ctrl.request(Intent::Closed, t);
-                if let Some(flag) = &sampling {
-                    flag.store(true, Ordering::Release);
-                }
                 if let Some(h) = &mut handle {
                     h.stop();
                 }
             }
         }
         let elapsed = stopping.map(|s| t.duration_since(s)).unwrap_or_default();
-        if stopping.is_some() && handle.is_none() && sampling.is_none() {
+        if stopping.is_some() && handle.is_none() {
             break;
         }
         if elapsed >= Duration::from_secs(5) {
@@ -351,21 +346,6 @@ fn run(config: Config, status: &mut Status, sink: Box<dyn Write + Send>) -> Resu
                 }
             }
         }
-        if t >= sample
-            && sampling.is_none()
-            && !config.scope.is_dump()
-            && stopping.is_none()
-            && let Some(id) = ctrl.active
-        {
-            sampling = Some(adb::spawn_process_query(
-                config.adb.clone(),
-                config.serial.clone(),
-                id,
-                events.clone(),
-                WakeSignal::default(),
-            ));
-            sample = t + Duration::from_secs(1);
-        }
         let (id, event) = match rx.recv_timeout(Duration::from_millis(10)) {
             Ok(BackendEvent::Processes {
                 session_id,
@@ -374,7 +354,6 @@ fn run(config: Config, status: &mut Status, sink: Box<dyn Write + Send>) -> Resu
                 observed_until,
                 ..
             }) => {
-                sampling = None;
                 if Some(session_id) == ctrl.active {
                     names.update_ps(result.ok(), observed_from, observed_until);
                 }
@@ -404,10 +383,7 @@ fn run(config: Config, status: &mut Status, sink: Box<dyn Write + Send>) -> Resu
                     status.discarded_entries += 1;
                     continue;
                 }
-                let (at, ms) = (queued.received_at(), queued.received_unix_ms());
-                let mut e = queued.into_inner();
-                names.observe(&e);
-                names.attribute(&mut e, at, !config.scope.is_dump());
+                let (mut e, ms) = queued.attributed(&mut names, !config.scope.is_dump());
                 e.provenance = session.next_record(ms);
                 let seq = match document::encode_record(&mut line, &header, &e) {
                     Ok(seq) => seq,
