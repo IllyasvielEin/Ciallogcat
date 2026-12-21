@@ -128,9 +128,9 @@ fn start(mut a: Args) -> Result<()> {
                 return Err(error("adb_error", status.error.unwrap_or_default(), 4));
             }
             if status.readiness.is_some() && status.bytes > 0 {
-                let mut response = serde_json::to_value(status)?;
+                let mut response = serde_json::to_value(&status)?;
                 response["session_dir"] = json!(dir);
-                response["mark"] = query::mark(&dir)?.into();
+                response["mark"] = query::mark(&dir, &status)?.into();
                 return emit(&response);
             }
         }

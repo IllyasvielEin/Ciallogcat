@@ -15,6 +15,18 @@ pub(super) struct Cursor {
     pub suffix: bool,
 }
 impl Cursor {
+    pub fn mark(src: &Source) -> Self {
+        Self {
+            id: src.id,
+            end: src.end,
+            count: src.count,
+            at: src.end,
+            seen: src.count,
+            tail: true,
+            suffix: src.count != 0,
+            ..Default::default()
+        }
+    }
     pub fn token(&self) -> String {
         let mut token = if self.suffix {
             "m"

@@ -21,19 +21,10 @@ fn preview(s: &str, n: usize) -> &str {
     &s[..s.floor_char_boundary(n)]
 }
 
-pub(super) fn mark(dir: &Path) -> Result<String> {
-    let src = Source::open(dir, true)?;
-    Ok(Cursor {
-        id: src.id,
-        end: src.end,
-        count: src.count,
-        at: src.end,
-        seen: src.count,
-        tail: true,
-        suffix: src.count != 0,
-        ..Default::default()
-    }
-    .token())
+pub(super) fn mark(dir: &Path, status: &session_management::Status) -> Result<String> {
+    // The writer may publish another batch between readiness and this read.
+    let src = Source::load(dir, Some(status))?;
+    Ok(Cursor::mark(&src).token())
 }
 
 struct Budget {
@@ -335,11 +326,11 @@ pub(super) fn run(cmd: &str, mut a: Args) -> Result<()> {
     };
     a.done()?;
     let mut src = Source::open(&path, session)?;
-    cursor.bind(&mut src)?;
     if start_at.is_some() {
-        cursor.at = src.end;
-        cursor.seen = src.count;
-        cursor.suffix = src.count != 0;
+        cursor = Cursor::mark(&src);
+        cursor.anchor = f.anchor;
+    } else {
+        cursor.bind(&mut src)?;
     }
     let mut collector = crashes::Collector::new(f.package.clone());
     let mut out = BufWriter::with_capacity(65536, io::stdout().lock());
@@ -517,4 +508,50 @@ pub(super) fn run(cmd: &str, mut a: Args) -> Result<()> {
         return Err(usage("increase --max-response-bytes"));
     }
     emit(&response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ciallogcat::{document::DocumentHeader, model::Level, session::Session};
+
+    #[test]
+    fn readiness_mark_uses_the_returned_status_even_if_another_batch_is_visible() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::default();
+        session.begin_attempt().unwrap();
+        session.stream_started().unwrap();
+        let header = DocumentHeader::live(session.id(), "TEST".into(), vec![LogBuffer::Main]);
+        let mut file = File::create(dir.path().join("logs.jsonl")).unwrap();
+        writeln!(file, "{}", json!(header)).unwrap();
+        let bytes = file.metadata().unwrap().len();
+        let mut start = session_management::Status {
+            bytes,
+            visible_end: Position {
+                offset: bytes,
+                seq: 0,
+            },
+            session_id: Some(header.session_id),
+            artifact_id: Some(header.artifact_id),
+            ..Default::default()
+        };
+        let mut e = LogEntry::new("10-23 10:00:00.000", 1, 2, "tag", Level::Info, "after");
+        e.provenance = session.next_record(Some(10));
+        let mut line = Vec::new();
+        document::encode_record(&mut line, &header, &e).unwrap();
+        file.write_all(&line).unwrap();
+        let token = mark(dir.path(), &start).unwrap();
+        let mut cursor = Cursor::parse(&token).unwrap();
+        assert_eq!(cursor.at.offset, start.bytes);
+        start.entries = 1;
+        start.bytes += line.len() as u64;
+        start.visible_end = Position {
+            seq: 1,
+            offset: start.bytes,
+        };
+        let mut src = Source::load(dir.path(), Some(&start)).unwrap();
+        cursor.bind(&mut src).unwrap();
+        assert_eq!(src.read(cursor.at.offset).unwrap(), cursor.end.offset);
+        assert_eq!(&*src.row().unwrap().message, "after");
+    }
 }

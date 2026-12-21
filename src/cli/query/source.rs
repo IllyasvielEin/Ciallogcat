@@ -1,6 +1,6 @@
 //! A single published fence for sequential, indexed and point reads.
 use super::*;
-use crate::cli::session_management::{self, Position};
+use crate::cli::session_management::{self, Position, Status};
 use ciallogcat::document::{ArtifactEnd, DocumentHeader, MAX_RECORD_BYTES, Summary};
 use std::io::{BufReader, Seek, SeekFrom};
 
@@ -65,6 +65,10 @@ impl Source {
         let state = session
             .then(|| session_management::read(path))
             .transpose()?;
+        Self::load(path, state.as_ref())
+    }
+    pub fn load(path: &Path, state: Option<&Status>) -> Result<Self> {
+        let session = state.is_some();
         let path = if session {
             path.join("logs.jsonl")
         } else {
@@ -75,7 +79,7 @@ impl Source {
         }
         let file = File::open(&path)?;
         let meta = file.metadata()?;
-        let bytes = state.as_ref().map_or(meta.len(), |s| s.bytes);
+        let bytes = state.map_or(meta.len(), |s| s.bytes);
         if bytes == 0 || bytes > meta.len() {
             return Err(invalid("invalid published file size"));
         }
@@ -116,7 +120,7 @@ impl Source {
             reads: begin,
         };
         let h = &src.header;
-        if let Some(s) = &state {
+        if let Some(s) = state {
             if s.artifact_id != Some(h.artifact_id) || s.session_id != Some(h.session_id) {
                 return Err(invalid("session identity mismatch"));
             }
@@ -135,7 +139,7 @@ impl Source {
             return Err(invalid("unpublished partial line"));
         }
         if !session
-            || state.as_ref().is_some_and(|s| {
+            || state.is_some_and(|s| {
                 s.shutdown
                     .as_ref()
                     .is_some_and(|v| v["footer_write"] == "confirmed")
