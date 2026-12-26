@@ -140,3 +140,36 @@ fn mixed_metadata_filters_are_applied_as_one_draft() {
     h.settle();
     assert_eq!(h.app.view.matches, [0, 4]);
 }
+
+#[test]
+fn first_device_keeps_the_configured_package_filter() {
+    let ctx = egui::Context::default();
+    let mut cfg = AppConfig::default();
+    cfg.filter.package = "com.example.app".into();
+    let mut app = CiallogcatApp::with_config(&ctx, cfg, None);
+    app.choose("dev".into());
+    assert_eq!(app.live.device.as_deref(), Some("dev"));
+    assert_eq!(app.cfg.filter.package, "com.example.app");
+}
+
+#[test]
+fn dismissing_a_regex_error_preserves_the_hidden_file_retry() {
+    let mut h = Harness::new(2);
+    h.app.cfg.filter.query = "[".into();
+    h.app.cfg.filter.regex = true;
+    h.app.view.schedule(Duration::ZERO);
+    h.app.notice = Some("cannot save file".into());
+    h.app.files.retry = Some(FileAction::Save);
+    h.settle();
+    assert!(h.app.view.error.is_some());
+    assert!(!h.has("cannot save file"));
+    if h.has("×") {
+        h.label("×");
+    }
+    h.app.cfg.filter.query.clear();
+    h.app.view.schedule(Duration::ZERO);
+    h.settle();
+    assert!(h.app.view.error.is_none());
+    assert_eq!(h.app.notice.as_deref(), Some("cannot save file"));
+    assert_eq!(h.app.files.retry, Some(FileAction::Save));
+}

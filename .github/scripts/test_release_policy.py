@@ -89,6 +89,12 @@ class ReleasePolicyTests(ReleaseFixture):
                 policy.validate_assets(self.dist, self.plan)
             extra.unlink()
 
+    def test_release_rejects_crlf_in_windows_checksum(self):
+        checksum = next(self.dist.glob("*windows*.zip.sha256"))
+        checksum.write_bytes(checksum.read_text().replace("\n", "\r\n").encode())
+        with self.assertRaises(ValueError):
+            policy.validate_assets(self.dist, self.plan)
+
     def test_checksums_cannot_name_other_files_or_hide_extra_lines(self):
         checksum = next(self.dist.glob("*.sha256"))
         original = checksum.read_text()

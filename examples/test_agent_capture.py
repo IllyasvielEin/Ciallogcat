@@ -152,6 +152,78 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(argv[argv.index("--cursor") + 1], "baseline")
         self.assertEqual(report["evidence"]["warnings"], [{"code": "package_unresolved", "records": 1}])
 
+    def test_interrupted_auto_start_stops_the_published_worker(self):
+        self.args.session_dir = None
+        self.pages = [page(state="completed")]
+        cli = self.cli
+
+        def interrupt_after_publication(binary, *argv, timeout):
+            if argv[0] != "start":
+                return cli(binary, *argv, timeout=timeout)
+            # Model the interval between the worker publishing status and the
+            # start client returning its receipt. No real process is left behind.
+            if "--session-dir" in argv:
+                self.session = Path(argv[argv.index("--session-dir") + 1])
+            else:
+                self.session = Path(self.temp.name) / "ciallogcat-00000000-0000-4000-8000-000000000001"
+            self.session.mkdir()
+            self.calls.append(("start", argv, timeout))
+            published = status(start_id=argv[argv.index("--start-id") + 1],
+                               session_dir=str(self.session))
+            (self.session / "status.json").write_text(json.dumps(published))
+            raise KeyboardInterrupt
+
+        with (patch.object(self, "cli", interrupt_after_publication),
+              patch.object(tempfile, "tempdir", self.temp.name)):
+            code, report = self.run_workflow()
+        self.assertEqual(code, 1)
+        self.assertEqual(report["errors"][0]["code"], "KeyboardInterrupt")
+        self.assertIsNone(self.action_at)
+        self.assertEqual(report["session_dir"], str(self.session))
+        start = self.calls[0][1]
+        stops = [argv for verb, argv, _ in self.calls if verb == "stop"]
+        self.assertEqual(len(stops), 1)
+        stop = stops[0]
+        self.assertEqual(stop[stop.index("--session-dir") + 1], str(self.session))
+        self.assertEqual(stop[stop.index("--if-start-id") + 1],
+                         start[start.index("--start-id") + 1])
+
+    def test_ascii_stdout_preserves_non_ascii_session_in_error_json(self):
+        session = Path(self.temp.name) / "日志"
+        result = subprocess.run(
+            [sys.executable, capture.__file__, "--serial", "MOCK",
+             "--cli", str(Path(self.temp.name) / "missing-cli"),
+             "--session-dir", str(session), "--", "executor"],
+            env=dict(os.environ, PYTHONIOENCODING="ascii:strict"),
+            capture_output=True, timeout=5)
+        self.assertEqual(len(result.stdout.splitlines()), 1, result.stderr)
+        self.assertEqual(result.returncode, 1)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["session_dir"], str(session))
+        self.assertEqual(report["errors"][0]["stage"], "start")
+
+    def test_oversized_integer_is_an_argument_error(self):
+        result = subprocess.run(
+            [sys.executable, capture.__file__, "--serial", "MOCK",
+             "--cli", str(Path(self.temp.name) / "missing-cli"),
+             "--max-entries", "9" * 311, "--", "executor"],
+            capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn(b"max-entries must be in", result.stderr)
+        self.assertNotIn(b"Traceback", result.stderr)
+
+    def test_abandoned_ends_readiness_polling_immediately(self):
+        self.start = status(state="reconnecting")
+        self.statuses = [status(state="abandoned", stale=False)]
+        self.pages = [page(state="abandoned")]
+        self.final = self.statuses[0]
+        self.args.ready_timeout = 1.25
+        code, report = self.run_workflow()
+        self.assertEqual(code, 1)
+        self.assertIsNone(self.action_at)
+        self.assertEqual(report["errors"][0]["code"], "capture_not_running")
+        self.assertEqual([verb for verb, _, _ in self.calls].count("status"), 1)
+
     def test_racing_directory_creation_never_stops_someone_elses_session(self):
         self.start_error = capture.WorkflowError("session_exists", "reserved")
         code, report = self.run_workflow()

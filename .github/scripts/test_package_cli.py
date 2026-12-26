@@ -69,6 +69,22 @@ class PackageCliTests(unittest.TestCase):
                         f"{digest}  {archive.name}\n",
                     )
 
+    def test_windows_archive_checksum_has_portable_lf_bytes(self):
+        # Model Windows' default text-mode translation even on a Linux runner.
+        original_open = Path.open
+
+        def windows_open(path, mode="r", *args, **kwargs):
+            if path.suffix == ".sha256" and mode == "w" and kwargs.get("newline") is None:
+                kwargs["newline"] = "\r\n"
+            return original_open(path, mode, *args, **kwargs)
+
+        with (patch.dict(os.environ, RELEASE_TAG="v1.0.0", RELEASE_PLATFORM="windows-x86_64"),
+              patch.object(Path, "open", windows_open)):
+            archive = PACKAGER.package()
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        self.assertEqual(archive.with_name(archive.name + ".sha256").read_bytes(),
+                         f"{digest}  {archive.name}\n".encode())
+
     def test_workspace_cli_version_is_independent_of_gui(self):
         metadata = json.dumps({"packages": [
             {"name": "ciallogcat", "version": "1.3.1"},

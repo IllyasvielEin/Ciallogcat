@@ -236,3 +236,38 @@ fn a_loaded_file_cannot_be_silently_trimmed_by_a_smaller_budget() {
     assert_eq!(h.app.cfg.memory_limit_mib, 300);
     assert!(h.app.notice.is_some());
 }
+
+#[test]
+fn save_then_open_finishes_when_the_live_reader_drains_without_rows() {
+    let dir = Directory::new();
+    let good = make(&dir, 3);
+    let backup = dir.0.join("empty.jsonl");
+    let mut h = Harness::new(0);
+    h.app.choose("dev".into());
+    let live = &mut h.app.live;
+    let id = live.ctrl.poll(Instant::now(), true).unwrap();
+    live.ctrl.started(id, Instant::now());
+    let source = &mut live.source;
+    source.buffers = h.app.cfg.buffers.clone();
+    source
+        .session
+        .begin_attempt(&source.buffers, &source.scope)
+        .unwrap();
+    source.session.stream_started().unwrap();
+
+    h.app.submit_file(Open, good.clone());
+    h.settle();
+    h.label("保存后打开…");
+    assert!(h.app.live.ctrl.is_stopping());
+    h.app.live.ctrl.exited(id, String::new(), Instant::now());
+    h.app.live.source.session.exited(Some(0), "");
+    h.settle();
+    assert_eq!(h.app.dialog, Some(Dialog::Path(SaveFirst)));
+    h.app.files.path = backup.display().to_string();
+    h.paint();
+    h.label("保存");
+    h.settle();
+    assert_eq!(h.app.dialog, None, "{:?}", h.app.notice);
+    assert_eq!(h.app.files.opened.as_ref().unwrap().0, good);
+    assert!(read(backup).entries.is_empty());
+}

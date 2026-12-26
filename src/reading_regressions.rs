@@ -120,3 +120,46 @@ fn highlight_keeps_cross_boundary_and_zero_width_matches_valid() {
         assert_eq!(highlighted, expected);
     }
 }
+
+#[test]
+fn repeated_f8_returns_to_the_original_reading_position() {
+    let mut h = Harness::new(300);
+    for pid in [1, 2] {
+        append(
+            &mut h.app,
+            model::LogEntry::new(
+                "",
+                pid,
+                pid,
+                "AndroidRuntime",
+                Level::Error,
+                "FATAL EXCEPTION: main",
+            ),
+        );
+    }
+    h.settle();
+    h.app.view.follow = false;
+    h.app.view.restore = Some(120.5 * (h.app.cfg.row_height + 6.0));
+    h.paint();
+    let original = h.app.view.scroll;
+    assert!(original > 100.0 * h.app.cfg.row_height);
+    for index in [300, 301] {
+        h.key(F8, M::NONE);
+        assert_eq!(h.app.view.context.as_ref().unwrap().origin, index);
+    }
+    h.key(Escape, M::NONE);
+    h.paint();
+    assert!(h.app.view.context.is_none());
+    assert_eq!(h.app.view.scroll, original);
+}
+
+#[test]
+fn detail_newline_after_a_full_chunk_adds_no_blank_row() {
+    let line = "x".repeat(512);
+    let message = format!("{line}\ny");
+    let rows: Vec<_> = reading_ui::segments(&message)
+        .into_iter()
+        .map(|range| message[range].trim_end_matches('\n'))
+        .collect();
+    assert_eq!(rows, [line.as_str(), "y"]);
+}

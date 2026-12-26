@@ -701,6 +701,32 @@ mod tests {
     }
 
     #[test]
+    fn mdns_tls_serial_is_wireless_without_a_port() {
+        let devices = parse_devices(
+            "adb-ABC123-xyz._adb-tls-connect._tcp device product:foo model:Pixel_9 transport_id:2",
+        );
+        assert_eq!(devices[0].transport, "Wi-Fi");
+    }
+
+    #[test]
+    fn permission_denial_keeps_the_full_state() {
+        let devices = parse_devices(
+            "ABC123                 no permissions (user in plugdev group; are your udev rules wrong?); see [http://developer.android.com/tools/device.html]",
+        );
+        assert_eq!(devices[0].state, "no permissions");
+        assert!(!devices[0].available());
+    }
+
+    #[test]
+    fn padded_device_listing_preserves_spaces_in_serial() {
+        let devices =
+            parse_devices("Test Phone 1           device usb:1-1 model:Pixel_9 transport_id:3");
+        assert_eq!(devices[0].serial, "Test Phone 1");
+        assert!(devices[0].available());
+        assert_eq!(devices[0].model.as_deref(), Some("Pixel_9"));
+    }
+
+    #[test]
     fn package_list_is_sorted_and_deduplicated() {
         assert_eq!(
             parse_packages("package:z.app\npackage:a.app\npackage:z.app\n"),

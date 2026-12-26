@@ -176,6 +176,15 @@ class FakeAdbTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertEqual(result.stderr, b"fake adb: unknown scenario: typo-scenario\n")
 
+    def test_history_includes_equal_fractional_timestamps(self) -> None:
+        for fraction in ("000", "000000000"):
+            with self.subTest(fraction=fraction):
+                result = self.run_fake(
+                    [*LOGCAT[:5], "-t", f"10-23 12:00:02.{fraction}", "-b", "main"], "history")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual([line.split()[-1] for line in result.stdout.splitlines()],
+                                 [b"history-2", b"history-3"])
+
     def test_positive_history_count_is_an_explicit_supported_argument(self) -> None:
         result = self.run_fake(LOGCAT[:6] + ["2"] + LOGCAT[7:])
         self.assertEqual(result.returncode, 0, result.stderr)

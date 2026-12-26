@@ -79,6 +79,14 @@ class EvidenceTests(unittest.TestCase):
             rows[1]["provenance"][key] = bad
             self.assertFalse(self.check(rows)["success"])
 
+    def test_provenance_counters_require_json_integers(self):
+        for key in ("seq", "attempt", "segment"):
+            for value in (True, 1.0):
+                with self.subTest(field=key, value=value):
+                    rows = fixture()
+                    rows[1]["provenance"][key] = value
+                    self.assertFalse(self.check(rows)["success"])
+
     def test_missing_duplicate_extra_records_and_trailing_data_fail(self):
         rows = fixture()
         for broken in (rows[:-1], [rows[0], rows[2]], [*rows[:2], rows[1], rows[2]]):

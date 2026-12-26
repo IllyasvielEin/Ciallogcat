@@ -682,3 +682,32 @@ fn indexed_metadata_filters_narrow_each_other_before_scan_limits() {
         unresolved(&expected)
     );
 }
+
+#[test]
+fn crash_group_time_belongs_to_first_seq_even_when_it_closes_last() {
+    let s = Sandbox::new();
+    let fatal = |seq, pid, message: &str| {
+        // A host clock adjustment makes the minimum time the wrong answer.
+        let mut entry = row(seq, message, Some(1000 - seq * 100));
+        entry["tag"] = "AndroidRuntime".into();
+        entry["pid"] = json!(pid);
+        entry
+    };
+    let file = s.file(&[
+        fatal(1, 10, "FATAL EXCEPTION: main"),
+        fatal(2, 10, "java.lang.IllegalStateException: first"),
+        fatal(3, 20, "FATAL EXCEPTION: main"),
+        fatal(4, 20, "java.lang.IllegalStateException: second"),
+        // Reusing writer 20 closes its incident before writer 10 reaches EOF.
+        fatal(
+            5,
+            20,
+            "FATAL EXCEPTION: worker\njava.lang.RuntimeException: other",
+        ),
+    ]);
+    let result = s.ok(&["crashes", "--file", &file, "--all"]);
+    let group = &result["groups"][0];
+    assert_eq!(group["occurrences"], 2);
+    assert_eq!(group["first_seq"], 1);
+    assert_eq!(group["first_observed_unix_ms"], 900);
+}

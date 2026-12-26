@@ -518,6 +518,72 @@ mod tests {
             error: None,
         }
     }
+    fn reselect_device(h: &mut Harness) {
+        h.app.live.devices = vec![adb::DeviceInfo {
+            serial: "dev".into(),
+            model: Some("Phone".into()),
+            state: "device".into(),
+            transport: "USB",
+        }];
+        h.paint();
+        h.label("dev");
+        h.label("Phone · USB");
+    }
+
+    #[test]
+    fn reselecting_the_running_device_keeps_its_reader() {
+        let mut h = Harness::new(0);
+        let id = simulate(&mut h);
+        reselect_device(&mut h);
+        assert_eq!(h.app.live.ctrl.active, Some(id));
+        assert!(matches!(h.app.live.ctrl.status, Status::Running(_)));
+    }
+
+    #[test]
+    fn reselecting_the_paused_device_does_not_resume() {
+        let mut h = Harness::new(0);
+        let id = simulate(&mut h);
+        h.app.live.request(Intent::Paused);
+        h.app.live.log(id, ended(), &mut h.app.view, "");
+        reselect_device(&mut h);
+        assert_eq!(h.app.live.ctrl.intent, Intent::Paused);
+    }
+
+    #[test]
+    fn expired_backoff_waits_for_the_unplugged_device() {
+        let mut h = Harness::new(0);
+        let live = &mut h.app.live;
+        live.adb = Some("adb".into());
+        live.discover = Instant::now() + Duration::from_secs(60);
+        live.device = Some("dev".into());
+        let past = Instant::now() - Duration::from_secs(2);
+        live.ctrl.request(Intent::Capture, past);
+        let id = live.ctrl.poll(past, true).unwrap();
+        live.ctrl.started(id, past);
+        live.ctrl.exited(id, "offline".into(), past);
+        live.poll(&h.ctx, &mut h.app.view, &h.app.cfg);
+        assert!(live.requested());
+        assert!(live.ctrl.active.is_none());
+        assert_eq!(live.label(), tr!("等待设备"));
+    }
+
+    #[test]
+    fn unix_time_hint_does_not_offer_an_optional_fraction() {
+        let mut h = Harness::new(0);
+        h.app.live.draft.mode = 1;
+        h.app.live.draft.time = "1792742400".into();
+        assert!(h.app.live.draft.parse().is_err());
+        h.app.live.draft.time.clear();
+        h.label("采集设置");
+        assert!(h.has("指定时间后持续采集（-T）"));
+        for (text, _) in &h.labels {
+            assert!(
+                !text.contains("可带小数"),
+                "misleading timestamp hint: {text}"
+            );
+        }
+    }
+
     #[test]
     fn drain_survives_pause_but_late_events_do_not_cross_device_or_attempt_boundaries() {
         let mut h = Harness::new(0);
