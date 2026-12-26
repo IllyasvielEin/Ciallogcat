@@ -484,21 +484,22 @@ fn parse_devices(output: &str) -> Vec<DeviceInfo> {
             // Read the trailing key:value fields backwards up to the state.
             let mut head = line;
             let mut model = None;
-            let (serial, state) = if let Some((serial, _)) = line.rsplit_once("no permissions")
-                && serial.ends_with(char::is_whitespace)
-            {
-                (serial.trim_end(), "no permissions")
-            } else {
-                loop {
-                    let (rest, field) = head.rsplit_once(char::is_whitespace)?;
-                    let rest = rest.trim_end();
-                    if let Some(name) = field.strip_prefix("model:") {
-                        model = Some(name.to_owned());
-                    } else if !field.contains(':') {
-                        break (rest, field);
+            let (serial, state) = loop {
+                let (rest, field) = head.rsplit_once(char::is_whitespace)?;
+                let rest = rest.trim_end();
+                if let Some(name) = field.strip_prefix("model:") {
+                    model = Some(name.to_owned());
+                } else if !field.contains(':') || field.starts_with('[') {
+                    // A permission denial may end with ADB's help URL.
+                    if (field == "permissions" || field.ends_with([']', ')']))
+                        && let Some((serial, _)) = head.rsplit_once("no permissions")
+                        && serial.ends_with(char::is_whitespace)
+                    {
+                        break (serial.trim_end(), "no permissions");
                     }
-                    head = rest;
+                    break (rest, field);
                 }
+                head = rest;
             };
 
             let transport = if serial.starts_with("emulator-") {
@@ -739,6 +740,14 @@ mod tests {
         assert_eq!(devices[0].serial, "Test Phone 1");
         assert!(devices[0].available());
         assert_eq!(devices[0].model.as_deref(), Some("Pixel_9"));
+    }
+
+    #[test]
+    fn permission_words_in_serial_do_not_override_device_state() {
+        let devices = parse_devices("Lab no permissions 1   device model:Pixel transport_id:3");
+        assert_eq!(devices[0].serial, "Lab no permissions 1");
+        assert!(devices[0].available());
+        assert_eq!(devices[0].model.as_deref(), Some("Pixel"));
     }
 
     #[test]
