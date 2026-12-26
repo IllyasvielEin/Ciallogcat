@@ -191,6 +191,36 @@ impl Source {
         }
         Ok(self.begin)
     }
+    /// The remaining window always ends at `end`. Reuse nearby rows when
+    /// walking backwards, especially when --same-pid skips many records.
+    pub fn read_previous(&mut self, end: u64, window: &mut Vec<u8>) -> Result<u64> {
+        let available = end - self.begin;
+        let size = available.min(self.reader.capacity() as u64) as usize;
+        loop {
+            let split = window[..window.len().saturating_sub(1)]
+                .iter()
+                .rposition(|&b| b == b'\n');
+            if split.is_some() || window.len() as u64 == available {
+                let start = split.map_or(0, |i| i + 1);
+                self.line.clear();
+                self.line.extend_from_slice(&window[start..]);
+                window.truncate(start);
+                return Ok(end - self.line.len() as u64);
+            }
+            if window.len() == size {
+                // A single record spans more than one window. Keep the
+                // ordinary bounded line reader and its validation here.
+                window.clear();
+                let start = self.previous(end)?;
+                self.read(start)?;
+                return Ok(start);
+            }
+            self.seek(end - size as u64)?;
+            window.resize(size, 0);
+            self.reader.read_exact(window)?;
+            self.reads += size as u64;
+        }
+    }
     pub fn find(&mut self, seq: u64) -> Result<(u64, u64, LogEntry)> {
         let (mut lo, mut hi) = (self.begin, self.end.offset);
         while lo < hi {

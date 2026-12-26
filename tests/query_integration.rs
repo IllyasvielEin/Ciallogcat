@@ -90,6 +90,39 @@ fn sparse_seeks_do_not_scan_history_or_confuse_ordinal_with_sequence() {
     assert_eq!(partial["partial_after"], true);
     assert_eq!(partial["partial_before"], true);
 }
+
+#[test]
+fn same_pid_context_reuses_reads_and_handles_lines_larger_than_the_window() {
+    let s = Sandbox::new();
+    let long = "🐱".repeat(9000);
+    let rows: Vec<_> = (1..=1601)
+        .map(|seq| {
+            let mut r = row(seq, if seq == 400 { &long } else { "other" }, None);
+            if !matches!(seq, 1 | 400 | 801 | 1601) {
+                r["pid"] = 9.into();
+            }
+            r
+        })
+        .collect();
+    let file = s.file(&rows);
+    let page = s.ok(&[
+        "context",
+        "--file",
+        &file,
+        "--seq=801",
+        "--before=2",
+        "--after=1",
+        "--same-pid",
+    ]);
+    assert_eq!(seqs(&page), [1, 400, 801, 1601]);
+    assert_eq!(page["skipped_other_pid"], 1597);
+    assert_eq!(page["records"][1]["message_bytes"], long.len());
+    assert_eq!(page["scan"]["records"], 1601);
+    assert!(
+        page["scan"]["file_bytes_read"].as_u64().unwrap() < 2 * fs::metadata(file).unwrap().len()
+    );
+}
+
 #[test]
 fn hostile_or_replaced_sources_cannot_reuse_old_positions() {
     let s = Sandbox::new();

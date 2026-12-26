@@ -173,7 +173,11 @@ fn context(mut src: Source, seq: u64, mut a: Args, b: Budget) -> Result<()> {
     let mut skipped = 0;
     let mut scanned = 1;
     let mut partial = [false; 2];
+    let mut window = Vec::new();
     for (side, mut wanted) in [before, after].into_iter().enumerate() {
+        if side == 1 && wanted > 0 {
+            src.seek(end)?;
+        }
         while wanted > 0
             && (if side == 0 {
                 start > src.begin
@@ -186,10 +190,9 @@ fn context(mut src: Source, seq: u64, mut a: Args, b: Budget) -> Result<()> {
                 break;
             }
             if side == 0 {
-                start = src.previous(start)?;
-                src.read(start)?;
+                start = src.read_previous(start, &mut window)?;
             } else {
-                end = src.read(end)?;
+                end = src.next(end)?;
             }
             if end - start > b.bytes {
                 partial[side] = true;
