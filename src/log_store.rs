@@ -67,17 +67,27 @@ impl LogStore {
     /// Chunk-relative positions stay stable across prefix eviction. Wrap once,
     /// including retained rows hidden by the current UI filter.
     pub fn next_incident(&self, after: Option<usize>) -> Option<usize> {
-        let mut positions = self.chunks.iter().enumerate().flat_map(|(i, chunk)| {
-            chunk
-                .incidents
-                .iter()
-                .map(move |&pos| i * CHUNK_SIZE + usize::from(pos) - self.offset)
-        });
-        let first = positions.next()?;
-        match after {
-            Some(i) if first <= i => positions.find(|&pos| pos > i).or(Some(first)),
-            _ => Some(first),
+        // Look up the first strictly later position in the current chunk.
+        // All subsequent chunks can use their first incident directly.
+        let first = |(i, chunk): (usize, &Arc<Chunk>)| {
+            let &p = chunk.incidents.front()?;
+            Some(i * CHUNK_SIZE + usize::from(p) - self.offset)
+        };
+        let mut chunks = self.chunks.iter().enumerate();
+        if let Some(i) = after.filter(|&i| i < self.len) {
+            let absolute = self.offset + i;
+            let (index, chunk) = chunks.nth(absolute / CHUNK_SIZE)?;
+            let slot = absolute % CHUNK_SIZE;
+            let n = chunk.incidents.partition_point(|&p| usize::from(p) <= slot);
+            if let Some(&p) = chunk.incidents.get(n) {
+                return Some(index * CHUNK_SIZE + usize::from(p) - self.offset);
+            }
+            // Wrap through the starting chunk if it has earlier positions.
+            return chunks
+                .chain(self.chunks.iter().enumerate().take(index + 1))
+                .find_map(first);
         }
+        chunks.find_map(first)
     }
 
     fn needs_chunk(&self) -> bool {
@@ -251,7 +261,19 @@ mod tests {
                     .collect();
                 assert_eq!(snapshot.incident_count(), indices.len());
                 assert_eq!(snapshot.next_incident(None), indices.first().copied());
-                for i in [0, 511, 1024, snapshot.len(), usize::MAX] {
+                let boundary = CHUNK_SIZE - snapshot.offset;
+                for i in [
+                    0,
+                    511,
+                    boundary - 1,
+                    boundary,
+                    1024,
+                    snapshot.len(),
+                    usize::MAX,
+                ]
+                .into_iter()
+                .chain(indices.iter().copied())
+                {
                     let expected = indices.iter().find(|&&n| n > i).or_else(|| indices.first());
                     assert_eq!(snapshot.next_incident(Some(i)), expected.copied());
                 }
