@@ -40,6 +40,14 @@ def release_metadata() -> tuple[str, str, str]:
     return tag, platform, version
 
 
+def write_checksum(archive: Path) -> None:
+    with archive.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    archive.with_name(archive.name + ".sha256").write_text(
+        f"{digest}  {archive.name}\n", encoding="utf-8"
+    )
+
+
 def package() -> Path:
     tag, platform, _ = release_metadata()
     name = f"ciallogcat-cli-{tag}-{platform}"
@@ -70,11 +78,7 @@ def package() -> Path:
                     info.mode = 0o755 if source.name == executable else 0o644
                     with source.open("rb") as stream:
                         bundle.addfile(info, stream)
-    with archive.open("rb") as stream:
-        digest = hashlib.file_digest(stream, "sha256").hexdigest()
-    archive.with_name(archive.name + ".sha256").write_text(
-        f"{digest}  {archive.name}\n", encoding="utf-8"
-    )
+    write_checksum(archive)
     return archive
 
 
@@ -145,10 +149,7 @@ def package_deb() -> Path:
         )
         subprocess.run(["dpkg-deb", "--build", "--root-owner-group", str(root),
                         str(archive.resolve())], check=True)
-    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-    archive.with_name(archive.name + ".sha256").write_text(
-        f"{digest}  {archive.name}\n", encoding="utf-8",
-    )
+    write_checksum(archive)
     return archive
 
 

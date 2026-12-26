@@ -5,11 +5,12 @@ Downloads distro packages into the chosen lab directory and extracts them there.
 The GUI and CLI must already be built. The resulting directory is disposable.
 """
 import argparse
-import hashlib
 import json
 from pathlib import Path
 import shutil
 import subprocess
+
+from file_hash import sha256
 
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGES = [
@@ -56,7 +57,7 @@ def main():
     for archive in archives:
         subprocess.run(["dpkg-deb", "-x", str(archive), str(runtime)], check=True, timeout=30)
     (packages / "manifest.json").write_text(json.dumps(
-        {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in archives}, indent=2) + "\n")
+        {p.name: sha256(p) for p in archives}, indent=2) + "\n")
 
     # Xvfb invokes /usr/bin/xkbcomp by a compiled-in path. Make this available in
     # a private mount namespace. Resolve distro relative symlinks (e.g. env ->
@@ -83,7 +84,7 @@ def main():
         if source.resolve() != destination:
             shutil.copy2(source, destination)
         manifest[name] = {"path": str(destination),
-                          "sha256": hashlib.sha256(destination.read_bytes()).hexdigest()}
+                          "sha256": sha256(destination)}
     (lab / "build-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     print(json.dumps({"prepared": str(lab), "binaries": manifest}))
 

@@ -52,7 +52,11 @@ while True:
         if result.returncode:
             raise RuntimeError(result.stderr)
         return json.loads(result.stdout), (time.monotonic() - tick) * 1000
-    capture_binary_sha256 = hashlib.sha256(Path(args.cli).read_bytes()).hexdigest()
+    digest = hashlib.sha256()
+    with Path(args.cli).open("rb") as stream:
+        for chunk in iter(lambda: stream.read(256 * 1024), b""):
+            digest.update(chunk)
+    capture_binary_sha256 = digest.hexdigest()
     samples = []
     started = time.monotonic()
     failure = None

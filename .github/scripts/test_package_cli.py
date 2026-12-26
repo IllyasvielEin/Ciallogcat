@@ -146,7 +146,7 @@ class PackageCliTests(unittest.TestCase):
             return "shlibs:Depends=libc6 (>= 2.39), libgcc-s1 (>= 4.2)\n"
         with patch.object(PACKAGER, "release_metadata", return_value=("v1.0", "linux-x86_64", "1.0.0")), patch.object(
             PACKAGER.subprocess, "check_output", side_effect=dependency_fixture
-        ) as resolve:
+        ) as resolve, patch.object(Path, "read_bytes", side_effect=AssertionError("read the whole DEB")):
             archive = PACKAGER.package_deb()
             self.assertEqual(resolve.call_args.args[0][0], "dpkg-shlibdeps")
         def inspect(*args):

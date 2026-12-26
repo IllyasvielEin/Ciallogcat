@@ -14,6 +14,8 @@ import argparse
 import select
 import signal
 
+from file_hash import sha256
+
 parser=argparse.ArgumentParser(description="Isolated native GUI experience session; JSON commands on stdin")
 parser.add_argument("--run-dir",type=Path,required=True)
 parser.add_argument("--binary",type=Path,required=True)
@@ -119,7 +121,7 @@ try:
   WINIT_X11_SCALE_FACTOR=str(args.scale))
  child=subprocess.Popen([str(args.binary.resolve())],env=env,
   stdin=subprocess.DEVNULL,stdout=(ROOT/'app.stdout').open('w'),stderr=(ROOT/'app.stderr').open('w'),start_new_session=True)
- record({'event':'started','pid':child.pid,'xvfb_pid':xvfb.pid,'display':DISPLAY,'binary':str(args.binary.resolve()),'binary_sha256':hashlib.sha256(args.binary.read_bytes()).hexdigest()})
+ record({'event':'started','pid':child.pid,'xvfb_pid':xvfb.pid,'display':DISPLAY,'binary':str(args.binary.resolve()),'binary_sha256':sha256(args.binary)})
  window=None
  def pid(window):
   typ=U();fmt=I();count=U();left=U();data=P()
