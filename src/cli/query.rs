@@ -327,7 +327,9 @@ pub(super) fn run(cmd: &str, mut a: Args) -> Result<()> {
     let mut stop = "upper_bound";
     let mut used_index = false;
     let matched = loop {
-        let plan = indexed
+        // Idle tail polls have no candidates. Offline --index still builds
+        // a requested sidecar even for an empty document.
+        let plan = (indexed && (!src.session || cursor.at.offset < src.end.offset))
             .then(|| index::plan(&mut src, &f, crash, cursor.seen))
             .flatten();
         if plan.is_some() {

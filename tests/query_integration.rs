@@ -400,11 +400,18 @@ fn a_newer_live_index_can_answer_only_the_published_prefix() {
     let query = |opts: &[&str]| {
         s.ok(&[&["query", "--session-dir", s.dir(), "--tag=App"][..], opts].concat())
     };
+    let mark = query(&["--start-at=end"]);
+    assert_eq!(mark["scan"]["indexed"], false);
+    assert_eq!(mark["scan"]["records"], 0);
+    assert_eq!(mark["snapshot"]["seq"], 64);
     let prefix = query(&[]);
     assert_eq!(seqs(&prefix), (1..=64).collect::<Vec<_>>());
     assert_eq!(prefix["scan"]["indexed"], true);
     let page = query(&["--limit=2"]);
     s.status(&latest);
+    let tail = query(&["--cursor", cursor(&mark)]);
+    assert_eq!(tail["scan"]["indexed"], true);
+    assert_eq!(seqs(&tail), (65..=164).collect::<Vec<_>>());
     let resume = query(&["--cursor", cursor(&page)]);
     assert_eq!(seqs(&resume), (3..=64).collect::<Vec<_>>());
     assert_eq!(resume["scan"]["indexed"], true);
