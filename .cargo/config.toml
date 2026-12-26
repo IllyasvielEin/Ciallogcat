@@ -1,0 +1,4 @@
+[alias]
+test-query = """test --locked --quiet -p ciallogcat-cli --bin ciallogcat-cli \
+    --test agent_loop --test cli_query_upgrade --test cli_text_output \
+    --test document_query_tests --test query_integration --test v2_agent_cli_contract"""
