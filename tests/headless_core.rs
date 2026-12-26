@@ -147,6 +147,9 @@ fn public_filter_matches_expected_corpus_with_noop_wake() {
     assert_eq!(entries.len(), 6, "filter snapshot stays immutable");
     let mut worker = Worker::default();
     let cases = [
+        ("  ", Verbose, "", false, false, vec![0, 1, 2, 3, 4, 5]),
+        ("", Error, "", false, false, vec![2, 4]),
+        (app, Verbose, "", false, false, vec![0, 1, 4, 5]),
         ("", Verbose, ".*", false, false, vec![0]),
         ("", Verbose, ".*", true, false, vec![0, 1, 2, 3, 4, 5]),
         (" com.example.app ", Warn, failure, true, false, vec![1, 5]),

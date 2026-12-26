@@ -31,12 +31,22 @@ pub fn scan(
 ) -> Result<FilterResult, String> {
     let matcher = compile_matcher(&spec)?;
     let mut matches = Vec::new();
-    for (i, e) in entries.iter().enumerate() {
-        if cancel.load(Ordering::Relaxed) {
-            return Err("cancelled".into());
-        }
-        if entry_matches(e, &spec, matcher.as_ref()) {
+    if matcher.is_none() && !spec.requires_log_fields() {
+        // All row kinds match. Keep cancellation responsive without reading the rows.
+        for i in 0..entries.len() {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("cancelled".into());
+            }
             matches.push(base + i);
+        }
+    } else {
+        for (i, e) in entries.iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("cancelled".into());
+            }
+            if entry_matches(e, &spec, matcher.as_ref()) {
+                matches.push(base + i);
+            }
         }
     }
     Ok(FilterResult {
