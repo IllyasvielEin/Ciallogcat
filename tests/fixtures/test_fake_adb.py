@@ -185,6 +185,13 @@ class FakeAdbTests(unittest.TestCase):
                 self.assertEqual([line.split()[-1] for line in result.stdout.splitlines()],
                                  [b"history-2", b"history-3"])
 
+    def test_yearless_leap_day_precedes_october_history(self) -> None:
+        result = self.run_fake(
+            [*LOGCAT[:5], "-t", "02-29 23:59:59.9", "-b", "main"], "history")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([line.split()[-1] for line in result.stdout.splitlines()],
+                         [b"history-1", b"history-2", b"history-3"])
+
     def test_positive_history_count_is_an_explicit_supported_argument(self) -> None:
         result = self.run_fake(LOGCAT[:6] + ["2"] + LOGCAT[7:])
         self.assertEqual(result.returncode, 0, result.stderr)

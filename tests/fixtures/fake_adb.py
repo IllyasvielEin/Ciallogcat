@@ -341,13 +341,13 @@ def diagnostic(command: str, args: list[str], scenario: str) -> int:
     return 0
 
 
-def history_time(value: str) -> tuple[int, int]:
+def history_time(value: str, year: int) -> tuple[int, int]:
     whole, fraction = value.split(".")
     if whole.isdigit():
         seconds = int(whole)
     else:
         if whole.count("-") == 1:
-            whole = "2026-" + whole
+            whole = f"{year}-" + whole
         seconds = calendar.timegm(time.strptime(whole, "%Y-%m-%d %H:%M:%S"))
     return seconds, int(fraction.ljust(9, "0"))
 
@@ -361,8 +361,11 @@ def logcat(args: list[str], scenario: str) -> int:
             if value.isdigit():
                 records = records[-int(value):]
             else:
-                since = history_time(value)
-                records = [(t, msg) for t, msg in records if history_time(t) >= since]
+                # Compare yearless dates in a leap year, preserving the fixture
+                # year for absolute calendar and Unix timestamps.
+                year = 2000 if value.count("-") == 1 else 2026
+                since = history_time(value, year)
+                records = [(t, msg) for t, msg in records if history_time(t, year) >= since]
         for timestamp, message in records:
             write_all(1, f"{timestamp} 1234 1235 I History: {message}\n".encode())
         if flag == "-T":
