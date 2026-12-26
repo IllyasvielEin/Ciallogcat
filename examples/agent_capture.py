@@ -6,18 +6,18 @@ cleanup belong to the supplied executor.
 """
 import argparse
 import json
-import math
 import os
 from pathlib import Path
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 
 
 POLL_SECONDS = 0.1
-TERMINAL = {"completed", "failed"}
+TERMINAL = {"completed", "failed", "abandoned"}
 
 
 class WorkflowError(RuntimeError):
@@ -39,7 +39,12 @@ def remaining(deadline, cap):
 
 def command(cli, *args, timeout=15):
     # subprocess.run kills and reaps this direct child on timeout/error.
-    result = subprocess.run([cli, *args], capture_output=True, text=True,
+    env = None
+    if args[:1] == ("start",) and "--session-dir" not in args:
+        # Use the same temporary root for Rust's temp_dir and receipt recovery.
+        root = tempfile.gettempdir()
+        env = dict(os.environ, TMPDIR=root, TMP=root, TEMP=root)
+    result = subprocess.run([cli, *args], env=env, capture_output=True, text=True,
                             encoding="utf-8", errors="replace", timeout=timeout)
     if result.returncode:
         try:
@@ -57,6 +62,24 @@ def command(cli, *args, timeout=15):
         return value
     except ValueError as error:
         raise WorkflowError("invalid_response", f"CLI returned invalid JSON: {error}") from error
+
+
+def published_session(start_id):
+    # A cancelled start can leave a running worker before we receive its path.
+    root = Path(tempfile.gettempdir())
+    for session in root.glob("ciallogcat-????????-????-????-????-????????????"):
+        path = session / "status.json"
+        try:
+            if session.is_symlink() or path.is_symlink() or not path.is_file():
+                continue
+            with path.open("rb") as source:
+                status = json.loads(source.read(131073))
+        except (OSError, ValueError):
+            continue
+        if (isinstance(status, dict) and status.get("start_id") == start_id
+                and status.get("session_dir") == str(session)):
+            return session
+    return None
 
 
 def cleanup_executor(child):
@@ -269,7 +292,7 @@ def run(args):
               "scan_bytes": (8388609, 67108864)}
     for name, (low, high) in ranges.items():
         value = getattr(args, name)
-        if not math.isfinite(value) or not low <= value <= high:
+        if not low <= value <= high:
             raise ValueError(f"{name.replace('_', '-')} must be in {low}..{high}")
     # Include an after-action status command and executor cleanup allowance.
     if (args.ready_timeout + args.action_timeout + args.failure_tail_secs
@@ -347,6 +370,10 @@ def run(args):
                        or getattr(error, "code", "") == "timeout")
         problem(stage, error)
     finally:
+        if cleanup and session is None:
+            session = published_session(start_id)
+            if session is not None:
+                report["session_dir"] = str(session)
         cleanup = cleanup and session is not None and session.is_dir()
         if cleanup:
             # One interrupt may kill the stop client before it writes the marker.
@@ -390,7 +417,7 @@ def run(args):
                         and capture.get("state") == "completed" and capture.get("reason") == "stopped"
                         and capture.get("diagnostics_complete")
                         and not capture.get("omitted_by_limit") and complete_scan)
-    print(json.dumps(report, ensure_ascii=False))
+    print(json.dumps(report))
     return 0 if report["ok"] else 1
 
 

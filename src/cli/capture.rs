@@ -120,6 +120,13 @@ fn start(specified: Option<String>, start_id: Option<SessionId>) -> Result<()> {
             if status.state == "failed" {
                 return Err(error("adb_error", status.error.unwrap_or_default(), 4));
             }
+            if status.state == "abandoned" {
+                return Err(error(
+                    "session_failed",
+                    "session abandoned before readiness",
+                    3,
+                ));
+            }
             if status.readiness.is_some()
                 && status.bytes > 0
                 && (!exited || status.state == "completed")
