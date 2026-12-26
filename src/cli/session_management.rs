@@ -49,7 +49,9 @@ impl Status {
         self.updated_unix_ms = now();
         if !self.session_dir.as_os_str().is_empty() {
             let mut file = tempfile::NamedTempFile::new_in(&self.session_dir)?;
-            serde_json::to_writer(&mut file, self)?;
+            // Serialize the small status once instead of issuing a file
+            // write for each JSON fragment on every live heartbeat.
+            file.write_all(&serde_json::to_vec(self)?)?;
             let path = self.session_dir.join("status.json");
             // MoveFileEx cannot replace a status file held without delete
             // sharing. Retry just the rename, for at most 127 ms of sleeps.
@@ -180,7 +182,7 @@ pub(super) fn manage(cmd: &str, mut a: Args) -> Result<()> {
     status.worker_exit_confirmed = Some(false);
     status.management_closed_unix_ms = Some(now());
     let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
-    serde_json::to_writer(&mut temp, &status)?;
+    temp.write_all(&serde_json::to_vec(&status)?)?;
     temp.as_file().sync_all()?;
     let current = read_session()?;
     if current.terminal() {
