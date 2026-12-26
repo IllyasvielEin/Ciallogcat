@@ -41,6 +41,14 @@ serde_json = "1"
 lto = "thin"
 codegen-units = 1
 
+# Fast edit/rebuild cycles with optimizations on. Keep final measurements
+# and distribution artifacts on the release profile.
+[profile.iterate]
+inherits = "release"
+lto = "off"
+codegen-units = 16
+incremental = true
+
 [package.metadata.deb]
 revision = ""
 maintainer = "IllyasvielEin <IllyasvielEin@users.noreply.github.com>"
