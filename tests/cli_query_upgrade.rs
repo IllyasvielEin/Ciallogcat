@@ -251,3 +251,35 @@ fn incident_matching_and_grouping_precede_utf8_preview_limits() {
     assert_eq!(out.rows(), rows);
     assert_eq!(out.summary()["scan"]["pages"], 3);
 }
+
+#[test]
+fn projected_jsonl_preserves_nulls_escaping_and_full_text() {
+    let s = Sandbox::new();
+    let message = "日志\n\"\\👋".repeat(320);
+    let mut app = row(7, &message, Some(12));
+    let tag = "尾".repeat(100);
+    app["tag"] = tag.clone().into();
+    app["text_loss"] = json!({"invalid_utf8_replaced":true,"truncated":false});
+    let file = s.file(&[app, entry_row(9, LogEntry::marker("event"), None)]);
+    let stream = s.run(&[
+        "query",
+        "--file",
+        &file,
+        "--all",
+        "--preview-bytes=1",
+        "--fields=tag,seq,message_bytes,pid,preview_truncated,message,text_loss,observed_unix_ms",
+    ]);
+    let expected = [
+        json!({"seq":7,"pid":42,"tag":tag,"message":message,"message_bytes":message.len(),
+            "preview_truncated":false,"observed_unix_ms":12,
+            "text_loss":{"truncated":false,"invalid_utf8_replaced":true}}),
+        json!({"seq":9,"pid":null,"tag":null,"message":"event","message_bytes":5,
+            "preview_truncated":false,"observed_unix_ms":null,"text_loss":null}),
+    ];
+    assert_eq!(stream.rows(), expected);
+    assert_eq!(
+        stream.stdout.as_bytes(),
+        expected.iter().flat_map(line).collect::<Vec<_>>()
+    );
+    assert_eq!(stream.summary()["records_returned"], 2);
+}

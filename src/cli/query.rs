@@ -52,6 +52,8 @@ impl Budget {
                 }
                 fields.push(name);
             }
+            // Match the key order of the buffered JSON object on the wire.
+            fields.sort_unstable();
         }
         Ok(Self {
             response: a.number("max-response-bytes", 65536, 8192, 1048576)? as usize,
@@ -61,59 +63,76 @@ impl Budget {
             fields,
         })
     }
-    fn row(&self, e: &LogEntry, n: usize) -> Value {
+}
+
+// Project the same fields into a buffered preview or directly into the JSONL
+// writer without allocating an object and copying its strings for every hit.
+struct Projection<'a>(&'a [&'static str], &'a LogEntry, usize);
+
+impl Serialize for Projection<'_> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let Self(keys, e, n) = *self;
         let p = e.provenance.unwrap();
         let msg = preview(&e.message, n);
         let clipped = msg.len() < e.message.len();
         let size = if n == usize::MAX { n } else { 256 };
         let log = e.log_fields();
-        let fields: &[&str] = match self.fields.as_slice() {
+        let fields: &[&str] = match keys {
             [] if log.is_some() => &["seq", "level", "tag", "message"],
             [] => &["seq", "kind", "message"],
             selected => selected,
         };
-        let mut row = json!({});
+        let mut row = serializer.serialize_map(None)?;
         for &key in fields {
-            row[key] = match key {
-                "seq" => p.seq.into(),
-                "message" => msg.into(),
-                "level" => log.map(|f| f.level.short()).into(),
-                "tag" => log.map(|f| preview(&f.tag, size)).into(),
-                "kind" => json!(e.kind),
-                "pid" => log.map(|f| f.pid).into(),
-                "tid" => log.map(|f| f.tid).into(),
-                "time" => log.map(|f| preview(&f.time, size)).into(),
-                "observed_unix_ms" => p.observed_unix_ms.into(),
-                "segment" => p.segment.into(),
-                "attempt" => p.attempt.into(),
-                "process" => e.process.as_deref().map(|s| preview(s, size)).into(),
-                "process_source" => json!(e.process_source),
-                "text_loss" => json!(e.text_loss),
-                "preview_truncated" => clipped.into(),
-                "message_bytes" => e.message.len().into(),
+            match key {
+                "seq" => row.serialize_entry(key, &p.seq)?,
+                "message" => row.serialize_entry(key, msg)?,
+                "level" => row.serialize_entry(key, &log.map(|f| f.level.short()))?,
+                "tag" => row.serialize_entry(key, &log.map(|f| preview(&f.tag, size)))?,
+                "kind" => row.serialize_entry(key, &e.kind)?,
+                "pid" => row.serialize_entry(key, &log.map(|f| f.pid))?,
+                "tid" => row.serialize_entry(key, &log.map(|f| f.tid))?,
+                "time" => row.serialize_entry(key, &log.map(|f| preview(&f.time, size)))?,
+                "observed_unix_ms" => row.serialize_entry(key, &p.observed_unix_ms)?,
+                "segment" => row.serialize_entry(key, &p.segment)?,
+                "attempt" => row.serialize_entry(key, &p.attempt)?,
+                "process" => {
+                    row.serialize_entry(key, &e.process.as_deref().map(|s| preview(s, size)))?
+                }
+                "process_source" => row.serialize_entry(key, &e.process_source)?,
+                "text_loss" => row.serialize_entry(key, &json!(e.text_loss))?,
+                "preview_truncated" => row.serialize_entry(key, &clipped)?,
+                "message_bytes" => row.serialize_entry(key, &e.message.len())?,
                 _ => unreachable!("validated field"),
-            };
+            }
         }
-        if self.fields.is_empty() {
+        if keys.is_empty() {
             if e.tag.len() > size {
-                row["metadata_preview_truncated"] = true.into();
+                row.serialize_entry("metadata_preview_truncated", &true)?;
             }
             if clipped {
-                row["message_bytes"] = e.message.len().into();
-                row["preview_truncated"] = true.into();
+                row.serialize_entry("message_bytes", &e.message.len())?;
+                row.serialize_entry("preview_truncated", &true)?;
             }
             if let Some(loss) = e.text_loss
                 && (loss.invalid_utf8_replaced || loss.truncated)
             {
-                row["text_loss"] = json!(loss);
+                row.serialize_entry("text_loss", &json!(loss))?;
             }
         }
-        row
+        row.end()
     }
+}
+
+impl Budget {
     fn append(&self, rows: &mut Vec<Value>, left: &mut usize, e: &LogEntry) -> bool {
         let mut n = self.preview;
         loop {
-            let row = self.row(e, n);
+            let row = serde_json::to_value(Projection(&self.fields, e, n)).unwrap();
             let len = serde_json::to_vec(&row).unwrap().len() + 1;
             if len <= *left {
                 *left -= len;
@@ -394,7 +413,10 @@ pub(super) fn run(cmd: &str, mut a: Args) -> Result<()> {
                     if budget.fields.is_empty() {
                         out.write_all(&src.line)?;
                     } else {
-                        serde_json::to_writer(&mut out, &budget.row(&row, usize::MAX))?;
+                        serde_json::to_writer(
+                            &mut out,
+                            &Projection(&budget.fields, &row, usize::MAX),
+                        )?;
                         out.write_all(b"\n")?;
                     }
                 } else if !budget.append(&mut rows, &mut left, &row) {
