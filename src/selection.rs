@@ -33,11 +33,28 @@ impl RowSelection {
     pub fn retain_classified(&mut self, matches: &[usize], range: std::ops::Range<usize>) {
         // A suffix not yet classified by this generation is still selected.
         // Only visit selected rows in this slice, not the entire set per frame.
-        let excluded = |i: &usize| matches.binary_search(i).is_err();
-        self.rows.extract_if(range.clone(), excluded).for_each(drop);
+        // Both sequences are sorted. Dense selections can consume matches in
+        // order, while a sparse selection can skip a long gap in one search.
+        let sparse = self.rows.len() < matches.len() / 2;
+        let mut pending = matches;
+        self.rows
+            .extract_if(range.clone(), |i| {
+                if sparse {
+                    return matches.binary_search(i).is_err();
+                }
+                if pending.first().is_some_and(|row| row < i) {
+                    pending = &pending[pending.partition_point(|row| row < i)..];
+                }
+                if pending.first() == Some(i) {
+                    pending = &pending[1..];
+                    return false;
+                }
+                true
+            })
+            .for_each(drop);
         if self
             .anchor
-            .is_some_and(|i| range.contains(&i) && excluded(&i))
+            .is_some_and(|i| range.contains(&i) && matches.binary_search(&i).is_err())
         {
             self.anchor = None;
         }
@@ -165,6 +182,26 @@ mod tests {
         let mut selection = RowSelection::default();
         selection.select_all(&[0, 1, 2]);
         assert_eq!(selection.copy_text(&entries), expected.join("\n"));
+    }
+    #[test]
+    fn pruning_a_classified_slice_keeps_the_unchecked_prefix_and_suffix() {
+        let all = (100..1100).collect::<Vec<_>>();
+        for step in [1, 3, 64] {
+            let selected = all.iter().copied().step_by(step).collect::<Vec<_>>();
+            for hits in [1, 2, 17, 1001] {
+                let mut selection = RowSelection::default();
+                selection.select_all(&selected);
+                let visible = all.iter().copied().step_by(hits).collect::<Vec<_>>();
+                let range = 134..1011;
+                selection.retain_classified(&visible, range.clone());
+                let expected = selected
+                    .iter()
+                    .copied()
+                    .filter(|i| !range.contains(i) || visible.contains(i));
+                assert!(selection.indices().eq(expected));
+                assert_eq!(selection.anchor, Some(100));
+            }
+        }
     }
     #[test]
     fn independent_pending_anchor_survives_trim_and_blocks_range_reinterpretation() {
