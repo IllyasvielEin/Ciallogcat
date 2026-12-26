@@ -93,6 +93,37 @@ fn waits_continue_past_noise_and_marks_remain_filter_neutral() {
 }
 
 #[test]
+fn crash_wait_uses_corrected_process_ownership() {
+    let s = Sandbox::new();
+    let mut fatal = row(1, "FATAL EXCEPTION: main", None);
+    fatal["tag"] = "AndroidRuntime".into();
+    fatal["level"] = "E".into();
+    fatal["process"] = serde_json::json!({"name": "com.old"});
+    let mut detail = row(2, "Process: com.actual, PID: 42", None);
+    detail["tag"] = "AndroidRuntime".into();
+    detail["level"] = "E".into();
+    s.publish(&[fatal, detail], true);
+    let wait = |package: &str| {
+        s.ok(&[
+            "crashes",
+            "--session-dir",
+            s.dir(),
+            "--mode=tail",
+            "--wait-ms=100",
+            "--package",
+            package,
+        ])
+    };
+    let actual = wait("com.actual");
+    assert_eq!(actual["incidents"], 1);
+    assert_eq!(actual["wait"]["stop_reason"], "matched");
+    let old = wait("com.old");
+    assert_eq!(old["incidents"], 0);
+    assert_eq!(old["groups"], serde_json::json!([]));
+    assert_eq!(old["wait"]["stop_reason"], "source_ended");
+}
+
+#[test]
 fn crash_signatures_keep_root_cause_and_native_symbol_and_fold_anr_ids() {
     let s = Sandbox::new();
     let mut rows = Vec::new();

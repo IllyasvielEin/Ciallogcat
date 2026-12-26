@@ -71,9 +71,36 @@ fn old_application_directory_is_not_loaded_or_modified() {
 }
 
 #[test]
+fn invalid_memory_limit_preserves_preferences_across_save() {
+    run_worker("invalid-memory-limit");
+}
+
+#[test]
 #[ignore = "internal worker; outer test provides an isolated environment and deadline"]
 fn config_worker() {
-    if env::var("CIALLOGCAT_CONFIG_TEST_MODE").unwrap() == "current-name-only" {
+    let mode = env::var("CIALLOGCAT_CONFIG_TEST_MODE").unwrap();
+    if mode == "invalid-memory-limit" {
+        let path = config_path().unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut original = serde_json::json!({
+            "language": "en",
+            "filter_history": ["timeout"],
+            "saved_filters": [{"name": "Network", "package": "com.example.app"}]
+        });
+        let expected: AppConfig = serde_json::from_value(original.clone()).unwrap();
+        original["memory_limit_mib"] = (-1).into();
+        fs::write(&path, serde_json::to_vec(&original).unwrap()).unwrap();
+
+        let loaded = AppConfig::load();
+        loaded.save().unwrap();
+        for config in [AppConfig::load(), loaded] {
+            assert_eq!(config.saved_filters, expected.saved_filters);
+            assert_eq!(config.filter_history, expected.filter_history);
+            assert_eq!(config.language, expected.language);
+        }
+        return;
+    }
+    if mode == "current-name-only" {
         let (base, expected) = if cfg!(windows) {
             ("APPDATA", "Ciallogcat")
         } else {

@@ -95,6 +95,8 @@ fn start(specified: Option<String>) -> Result<()> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x08000000);
     }
+    #[cfg(test)]
+    tests::start_race::configure(&mut cmd, &dir);
     let mut worker = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -113,6 +115,8 @@ fn start(specified: Option<String>) -> Result<()> {
                 return emit(&response);
             }
         }
+        #[cfg(test)]
+        tests::start_race::finish_after_status_check(&dir, &mut worker);
         if worker.try_wait()?.is_some() {
             return Err(error("session_failed", "worker ended before readiness", 3));
         }

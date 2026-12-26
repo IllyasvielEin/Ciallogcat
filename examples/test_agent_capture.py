@@ -159,6 +159,17 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(report["errors"][0]["code"], "session_exists")
         self.assertEqual([verb for verb, _, _ in self.calls], ["start"])
 
+    def test_invalid_start_never_stops_a_racing_session(self):
+        # The CLI rejects the serial before attempting mkdir. The directory
+        # created during the mocked start therefore belongs to another caller.
+        self.args.serial = "-invalid"
+        self.start_error = capture.WorkflowError("invalid_arguments", "invalid device serial")
+        code, report = self.run_workflow()
+        self.assertEqual(code, 1)
+        self.assertEqual(report["errors"][0]["code"], "invalid_arguments")
+        self.assertIsNone(self.action_at)
+        self.assertEqual([verb for verb, _, _ in self.calls], ["start"])
+
     def test_success_header_only_baseline_and_published_boundaries(self):
         code, report = self.run_workflow()
         self.assertEqual(code, 0)
