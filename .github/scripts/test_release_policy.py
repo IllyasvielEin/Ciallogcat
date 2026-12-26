@@ -32,7 +32,7 @@ class ReleaseFixture(unittest.TestCase):
             if not name.endswith(".sha256"):
                 package = self.dist / name
                 package.write_bytes(b"fixture " + name.encode())
-                package.with_name(name + ".sha256").write_text(f"{policy.digest(package)}  {name}\n")
+                package.with_name(name + ".sha256").write_text(f"{policy.digest(package)}  {name}\n", newline="\n")
 
 
 class ReleasePolicyTests(ReleaseFixture):
@@ -100,10 +100,10 @@ class ReleasePolicyTests(ReleaseFixture):
         original = checksum.read_text()
         for text in (original.replace(original[:64], "0" * 64), original + original,
                      original.replace("  ciallogcat", "  ../ciallogcat")):
-            checksum.write_text(text)
+            checksum.write_text(text, newline="\n")
             with self.assertRaises(ValueError):
                 policy.validate_assets(self.dist, self.plan)
-        checksum.write_text(original)
+        checksum.write_text(original, newline="\n")
         package = checksum.with_name(checksum.name.removesuffix(".sha256"))
         package.write_bytes(b"tampered")
         with self.assertRaises(ValueError):

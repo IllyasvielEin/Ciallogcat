@@ -71,7 +71,7 @@ class PublishTests(ReleaseFixture):
                 # Even a self-consistent replacement must differ from our build.
                 package = next(p for p in directory.iterdir() if not p.name.endswith(".sha256"))
                 package.write_bytes(b"different build")
-                package.with_name(package.name + ".sha256").write_text(f"{digest(package)}  {package.name}\n")
+                package.with_name(package.name + ".sha256").write_text(f"{digest(package)}  {package.name}\n", newline="\n")
         elif "--draft=false" in args:
             self.release["draft"] = False
             self.release["prerelease"] = "--prerelease=true" in args
