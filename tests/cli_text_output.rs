@@ -115,6 +115,8 @@ fn process_width_keeps_whole_graphemes_and_jsonl_keeps_full_name() {
     let s = Sandbox::new();
     for (name, width, expected) in [
         ("org.chromium.renderer:123", "9", "org.…:123"),
+        ("app:worker", "6", "ap…ker"),
+        ("A B C", "4", "A… C"),
         ("雪山旅館", "5", "雪…館"),
         ("e\u{301}xyzt", "3", "e\u{301}…t"),
         ("🐕‍🦺hello👨‍👩‍👦", "5", "🐕‍🦺…👨‍👩‍👦"),

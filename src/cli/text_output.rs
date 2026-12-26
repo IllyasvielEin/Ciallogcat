@@ -2,6 +2,7 @@
 use super::*;
 use ciallogcat::model::LogEntry;
 use jiff::tz::TimeZone;
+use std::borrow::Cow;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -116,7 +117,7 @@ impl Text {
 /// complete grapheme clusters (including combining marks and emoji sequences)
 /// on both sides so renderer/process suffixes remain useful. Only this derived
 /// display field changes: the original record and message stay untouched.
-fn process_field(name: &str, width: usize) -> (String, bool) {
+fn process_field(name: &str, width: usize) -> (Cow<'_, str>, bool) {
     fn fit<'a>(clusters: impl Iterator<Item = &'a str>, mut remaining: usize) -> usize {
         let mut bytes = 0;
         for cluster in clusters {
@@ -129,7 +130,17 @@ fn process_field(name: &str, width: usize) -> (String, bool) {
         bytes
     }
     if width == 0 {
-        return (name.to_owned(), false);
+        return (Cow::Borrowed(name), false);
+    }
+    // Printable ASCII has one display column per byte. Keep controls
+    // (including CRLF) and non-ASCII names on the grapheme-aware path.
+    if name.bytes().all(|b| (b' '..=b'~').contains(&b)) {
+        if name.len() > width {
+            let left = &name[..(width - 1) / 2];
+            let right = &name[name.len() - width / 2..];
+            return (format!("{left}…{right}").into(), true);
+        }
+        return (format!("{name:<width$}").into(), false);
     }
     let truncated = name.width() > width;
     let mut rendered = if truncated {
@@ -143,5 +154,5 @@ fn process_field(name: &str, width: usize) -> (String, bool) {
         ' ',
         width.saturating_sub(rendered.width()),
     ));
-    (rendered, truncated)
+    (rendered.into(), truncated)
 }
