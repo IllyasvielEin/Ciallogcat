@@ -302,6 +302,30 @@ fn nonmonotonic_time_unicode_regex_and_partial_pages_have_index_scan_parity() {
     assert_eq!(found, (1..=60).map(|n| n * 51).collect::<Vec<_>>());
 }
 #[test]
+fn crash_groups_keep_first_seen_order_and_count_repeats_after_the_cap() {
+    let s = Sandbox::new();
+    let anr = |seq, message: &str| {
+        let mut r = row(seq, message, Some(seq));
+        r["tag"] = "ActivityManager".into();
+        r
+    };
+    let mut rows = vec![anr(1, "ANR in z\nANR in a")];
+    rows.extend((2..=500).map(|i| anr(i, &format!("ANR in service{i}"))));
+    rows.push(anr(501, "ANR in z"));
+    let file = s.file(&rows);
+    let result = s.ok(&["crashes", "--file", &file, "--all", "--max-scan-records=23"]);
+    let groups = result["groups"].as_array().unwrap();
+    assert_eq!(result["incidents"], 502);
+    assert_eq!(result["groups_truncated"], true);
+    assert_eq!(groups.len(), 20);
+    assert_eq!(groups[0]["process"], "z");
+    assert_eq!(groups[0]["occurrences"], 2);
+    assert_eq!(groups[0]["last_seq"], 501);
+    assert_eq!(groups[1]["process"], "a");
+    assert_eq!(groups[19]["process"], "service19");
+}
+
+#[test]
 fn crash_index_skips_routine_writers_and_keeps_multiline_openers_and_frames() {
     let s = Sandbox::new();
     let mut rows = Vec::new();

@@ -34,6 +34,9 @@ struct Incident {
 pub(super) struct Collector {
     open: Vec<Incident>,
     groups: Vec<Incident>,
+    // Keep groups in discovery order for same-sequence ties. Only the
+    // indices are sorted, so the lookup never duplicates long signatures.
+    by_signature: Vec<usize>,
     incidents: u64,
     truncated: bool,
     package: String,
@@ -181,11 +184,22 @@ impl Collector {
         }
         self.incidents += 1;
         e.key();
-        if let Some(g) = self
-            .groups
-            .iter_mut()
-            .find(|g| g.kind == e.kind && g.signature == e.signature)
-        {
+        // A short linear search is faster for the usual handful of signatures.
+        let found = if self.groups.len() < 16 {
+            self.groups
+                .iter()
+                .position(|g| g.kind == e.kind && g.signature == e.signature)
+        } else {
+            self.by_signature
+                .binary_search_by(|&index| {
+                    let g = &self.groups[index];
+                    (g.kind, &g.signature).cmp(&(e.kind, &e.signature))
+                })
+                .ok()
+                .map(|i| self.by_signature[i])
+        };
+        if let Some(i) = found {
+            let g = &mut self.groups[i];
             g.occurrences += 1;
             g.first_seq = g.first_seq.min(e.first_seq);
             g.last_seq = g.last_seq.max(e.last_seq);
@@ -195,6 +209,11 @@ impl Collector {
                 }
             }
         } else if self.groups.len() < 500 {
+            let slot = self.by_signature.partition_point(|&index| {
+                let g = &self.groups[index];
+                (g.kind, &g.signature) < (e.kind, &e.signature)
+            });
+            self.by_signature.insert(slot, self.groups.len());
             self.groups.push(e);
         } else {
             self.truncated = true;
