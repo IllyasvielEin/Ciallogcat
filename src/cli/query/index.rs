@@ -56,7 +56,13 @@ fn archive_path(src: &Source) -> PathBuf {
 #[derive(Default)]
 struct Chunk {
     slots: Vec<[u64; 3]>, // byte offset, sequence, observed milliseconds
-    terms: HashMap<String, Vec<u8>>,
+    // Keep native keys while accumulating rows. Encode each distinct term
+    // only once when the chunk is published in the existing sidecar format.
+    levels: [Vec<u8>; Level::ALL.len()],
+    pids: HashMap<u32, Vec<u8>>,
+    tags: HashMap<Arc<str>, Vec<u8>>,
+    processes: HashMap<Option<Arc<str>>, Vec<u8>>,
+    incidents: Vec<u8>,
     // Transposed bloom masks: one byte holds the same bit for eight blocks.
     masks: Vec<[u8; BITS]>,
     text_bytes: usize,
@@ -92,19 +98,17 @@ impl Writer {
         c.slots
             .push([offset, id.seq, id.observed_unix_ms.unwrap_or(u64::MAX)]);
         if let Some(f) = e.log_fields() {
-            let mut add = |key: String| {
-                c.terms
-                    .entry(key)
-                    .or_default()
-                    .extend_from_slice(&(i as u32).to_le_bytes())
-            };
-            add(format!("l{}", f.level.short()));
-            add(format!("p{}", f.pid));
-            add(format!("t{}", f.tag));
-            add(f
-                .process
-                .as_ref()
-                .map_or_else(|| "?".into(), |s| format!("a{s}")));
+            let bytes = (i as u32).to_le_bytes();
+            c.levels[f.level as usize].extend_from_slice(&bytes);
+            c.pids.entry(f.pid).or_default().extend_from_slice(&bytes);
+            c.tags
+                .entry(f.tag.clone())
+                .or_default()
+                .extend_from_slice(&bytes);
+            c.processes
+                .entry(f.process.clone())
+                .or_default()
+                .extend_from_slice(&bytes);
             // Only a matching opener can make later lines from this tag
             // relevant. Keep that knowledge across chunks and live flushes.
             if let Some((_, prefix, _)) = ciallogcat::incident::rule(&f.tag)
@@ -112,7 +116,7 @@ impl Writer {
                     || crashes::lines(e).any(|line| line.starts_with(prefix)))
             {
                 self.started.insert(prefix);
-                add("c".into());
+                c.incidents.extend_from_slice(&bytes);
             }
         }
         if i.is_multiple_of(BLOCK * 8) {
@@ -164,8 +168,24 @@ impl Writer {
             }
             d.pages.push((lo, hi, section(&buf)));
         }
-        for (key, bytes) in c.terms {
-            d.postings.insert(key, section(&bytes));
+        for (level, rows) in Level::ALL.into_iter().zip(c.levels) {
+            if !rows.is_empty() {
+                d.postings
+                    .insert(format!("l{}", level.short()), section(&rows));
+            }
+        }
+        for (pid, rows) in c.pids {
+            d.postings.insert(format!("p{pid}"), section(&rows));
+        }
+        for (tag, rows) in c.tags {
+            d.postings.insert(format!("t{tag}"), section(&rows));
+        }
+        for (process, rows) in c.processes {
+            let term = process.map_or_else(|| "?".into(), |s| format!("a{s}"));
+            d.postings.insert(term, section(&rows));
+        }
+        if !c.incidents.is_empty() {
+            d.postings.insert("c".into(), section(&c.incidents));
         }
         d.len = data.len() as u32;
         let meta = serde_json::to_vec(&d)?;

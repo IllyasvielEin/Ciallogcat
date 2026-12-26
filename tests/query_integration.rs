@@ -226,7 +226,7 @@ fn indexed_rows() -> Vec<Value> {
                 Some(10000 + 1031 - i),
             );
             r["pid"] = (i % 13).into();
-            r["tag"] = if app { "App.Net" } else { "App.Disk" }.into();
+            r["tag"] = if app { "App.Net雪" } else { "App.Disk" }.into();
             if app {
                 r["process"] = json!({"name":"io.app:sub"});
                 r["level"] = "W".into();
@@ -256,6 +256,8 @@ fn nonmonotonic_time_unicode_regex_and_partial_pages_have_index_scan_parity() {
         &["--query=te", "--ignore-case"],
         &["--min-level=W", "--pid=1"],
         &["--tag-exclude=Disk"],
+        &["--tag=雪"],
+        &["--pid=10"],
         &["--tag=App", "--package=io.app"],
         &[
             "--since=1970-01-01T00:00:10.751Z",
