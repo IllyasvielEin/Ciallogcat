@@ -16,6 +16,8 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # Retain file and line numbers for CI failures without full debugger data.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
   linux-headless:
