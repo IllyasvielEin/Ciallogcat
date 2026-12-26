@@ -105,7 +105,6 @@ def validate(path, count, size, source):
 def measure(command, env, stdout_path, stderr_path, deadline=75):
     """Only wait/sample our Popen child; only signal its private process group."""
     peak_rss = peak_hwm = samples = 0
-    usage = None
     timed_out = False
     started = time.monotonic()
     with stdout_path.open("wb") as stdout, stderr_path.open("wb") as stderr:

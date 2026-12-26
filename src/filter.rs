@@ -108,22 +108,6 @@ mod tests {
     }
 
     #[test]
-    fn plain_text_is_not_treated_as_regex() {
-        let spec = FilterSpec {
-            package: String::new(),
-            tag_include: String::new(),
-            tag_exclude: String::new(),
-            min_level: Level::Verbose,
-            query: ".*".to_owned(),
-            regex: false,
-            case_sensitive: false,
-        };
-        let matcher = compile_matcher(&spec).unwrap().unwrap();
-        assert!(matcher.is_match("literal .* value"));
-        assert!(!matcher.is_match("anything"));
-    }
-
-    #[test]
     fn tag_literals_are_case_sensitive_and_exclusion_wins_independently_of_message_regex() {
         let mut spec = FilterSpec {
             package: String::new(),

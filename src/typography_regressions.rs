@@ -1,4 +1,3 @@
-//! Typography role, metadata contrast and compact menu behavior regressions.
 use super::ui_test_support::Harness;
 use super::*;
 

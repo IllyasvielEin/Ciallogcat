@@ -89,7 +89,6 @@ fn probe(ui: &mut egui::Ui, p: &Value) {
         "unsupported" => "不支持",
         "permission_denied" => "无权限",
         "timed_out" => "超时",
-        "cancelled" => "已取消",
         _ => "未知 / 未成功",
     };
     let title = p["probe"].as_str().unwrap_or_default();

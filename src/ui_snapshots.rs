@@ -197,11 +197,6 @@ fn render(scene: &Scene) {
 #[test]
 #[ignore = "visual review tooling; needs a wgpu adapter"]
 fn ui_snapshots() {
-    let dir = output_dir();
-    std::fs::create_dir_all(dir.join("config")).expect("config dir");
-    // Never touch the user's real settings.
-    unsafe { std::env::set_var("CIALLOGCAT_CONFIG_DIR", dir.join("config")) };
-
     let scenes = [
         Scene {
             name: "empty-dark",

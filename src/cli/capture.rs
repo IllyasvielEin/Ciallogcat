@@ -427,7 +427,6 @@ fn run(config: Config, status: &mut Status, sink: Box<dyn Write + Send>) -> Resu
                     && code == Some(0)
                     && reader_error.is_none()
                 {
-                    ctrl.completed(id, t);
                     status.reason = Some("snapshot_complete".into());
                 } else {
                     let message = reader_error

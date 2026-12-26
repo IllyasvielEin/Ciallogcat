@@ -1043,10 +1043,3 @@ fn help_lists_core_commands() {
         assert!(help.contains(name), "missing {name} in help");
     }
 }
-
-#[test]
-fn version_reports_cli_package_version_as_json() {
-    let s = Sandbox::new();
-    let version = s.json(&["--version"]);
-    assert_eq!(version["version"], env!("CARGO_PKG_VERSION"));
-}

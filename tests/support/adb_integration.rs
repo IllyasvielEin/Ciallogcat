@@ -101,7 +101,6 @@ fn run_scenario(scenario: &str) {
             )
             .env("CIALLOGCAT_FAKE_TRACE", &sandbox.trace)
             .env("CIALLOGCAT_ADB", &sandbox.adb)
-            .env("CIALLOGCAT_CONFIG_DIR", sandbox.root.join("config"))
             .stdin(Stdio::null())
             .stdout(Stdio::from(log.try_clone().unwrap()))
             .stderr(Stdio::from(log))

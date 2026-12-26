@@ -412,9 +412,6 @@ _version: 2
 "超时":
   en: "Timed out"
   zh-CN: "超时"
-"已取消":
-  en: "Cancelled"
-  zh-CN: "已取消"
 "未知 / 未成功":
   en: "Unknown / unsuccessful"
   zh-CN: "未知 / 未成功"

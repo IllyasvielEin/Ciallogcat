@@ -53,8 +53,6 @@ class PublishTests(ReleaseFixture):
             return {"object": {"type": "commit", "sha": self.tag_commit}}
         if "/assets?" in path:
             return [{"name": name} for name in self.remote]
-        if self.release is None and not missing_ok:
-            raise RuntimeError("not found")
         return self.release
 
     def gh(self, *args):

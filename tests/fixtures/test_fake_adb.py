@@ -398,7 +398,6 @@ class FakeAdbTests(unittest.TestCase):
         result = self.run_fake(LOGCAT, "burst", timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(len(result.stdout), 32 * 1024 * 1024)
-        self.assertGreater(len(result.stdout), 16 * 1024 * 1024)
         lines = result.stdout.splitlines(keepends=True)
         self.assertEqual(len(lines), 128)
         for number, data in enumerate(lines):

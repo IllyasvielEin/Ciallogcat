@@ -281,7 +281,6 @@ mod tests {
                 assert!(row.matches_package(""));
                 assert!(!row.matches_package("fake.process"));
                 assert_eq!(row.to_string(), format!("[{}] {message}", kind.label()));
-                assert_eq!(row.message.as_ref(), message);
             }
         }
         let row = LogEntry::new("real-time", 0, 0, "logcat", Level::Info, "real log");

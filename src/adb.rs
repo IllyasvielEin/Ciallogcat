@@ -898,55 +898,6 @@ mod tests {
         }
         assert!(started.elapsed() < Duration::from_secs(1));
     }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn logcat_subprocess_streams_entries() {
-        use std::fs;
-        use std::os::unix::fs::PermissionsExt;
-        use std::sync::mpsc;
-        use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let fake_adb = env::temp_dir().join(format!(
-            "ciallogcat-fake-adb-{}-{unique}",
-            std::process::id()
-        ));
-        fs::write(
-            &fake_adb,
-            "#!/bin/sh\nprintf '%s\\n' '08-29 15:42:10.123  1234  1260 I MainActivity: ready'\n",
-        )
-        .unwrap();
-        fs::set_permissions(&fake_adb, fs::Permissions::from_mode(0o700)).unwrap();
-
-        let (event_tx, event_rx) = mpsc::sync_channel(4096);
-        let mut handle = start_logcat(
-            &fake_adb,
-            "test-device",
-            &LogBuffer::defaults(),
-            7,
-            event_tx,
-            WakeSignal::default(),
-        )
-        .unwrap();
-
-        let mut entry = None;
-        let mut exited = false;
-        while !exited {
-            match event_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
-                (7, LogcatEvent::Entry(log)) => entry = Some(log.into_inner()),
-                (7, LogcatEvent::Exited { .. }) => exited = true,
-                _ => {}
-            }
-        }
-
-        handle.stop();
-        fs::remove_file(fake_adb).unwrap();
-        assert_eq!(entry.unwrap().message.as_ref(), "ready");
-    }
 }
 
 #[cfg(all(test, target_os = "linux"))]

@@ -449,7 +449,6 @@ mod tests {
         assert_eq!(store.unresolved_count(), 1);
         assert!(store[0].log_fields().is_none() && store[1].log_fields().is_none());
         assert!(store[0].process.is_none() && store[1].process.is_none());
-        assert_eq!(store.unresolved_count(), 1);
         store.drain_front(2);
         assert_eq!(store.unresolved_count(), 1);
         assert!(store[0].is_unresolved_process());

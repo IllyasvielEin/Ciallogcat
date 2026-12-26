@@ -136,7 +136,6 @@ class Display:
 
 def stop(child: subprocess.Popen) -> None:
     if child.poll() is not None:
-        child.wait()
         return
     child.terminate()
     try:

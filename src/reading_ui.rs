@@ -24,9 +24,6 @@ pub(super) fn detail_layout(
         }
         let start = hit.start.saturating_sub(offset).min(text.len());
         let end = hit.end.saturating_sub(offset).min(text.len());
-        if start < cursor {
-            continue;
-        }
         job.append(&text[cursor..start], 0.0, base.clone());
         let mut highlighted = base.clone();
         highlighted.background = if current == Some(index) {
