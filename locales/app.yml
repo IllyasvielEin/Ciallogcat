@@ -508,9 +508,9 @@ _version: 2
 "历史条数":
   en: "History count"
   zh-CN: "历史条数"
-"2026-10-24 08:00:00.000 或 Unix 时间戳（秒，可带小数）":
-  en: "2026-10-24 08:00:00.000 or a Unix timestamp in seconds"
-  zh-CN: "2026-10-24 08:00:00.000 或 Unix 时间戳（秒，可带小数）"
+"2026-10-24 08:00:00.000 或 Unix 时间戳（秒，须带小数点）":
+  en: "2026-10-24 08:00:00.000 or Unix seconds with a decimal point"
+  zh-CN: "2026-10-24 08:00:00.000 或 Unix 时间戳（秒，须带小数点）"
 "按设备时间；Unix 时间戳须带小数点。不是精确的断点续传位置。":
   en: "Uses device time; a Unix timestamp must include a decimal point. Not an exact resume position."
   zh-CN: "按设备时间；Unix 时间戳须带小数点。不是精确的断点续传位置。"

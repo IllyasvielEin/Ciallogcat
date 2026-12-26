@@ -64,7 +64,10 @@ pub fn segments(text: &str) -> Vec<Range<usize>> {
     let mut start = 0;
     while start < text.len() {
         let end = text.floor_char_boundary(start + 512);
-        let end = text[start..end].find('\n').map_or(end, |n| start + n + 1);
+        let end = text[start..end].find('\n').map_or_else(
+            || end + usize::from(text[end..].starts_with('\n')),
+            |n| start + n + 1,
+        );
         rows.push(start..end);
         start = end;
     }
@@ -73,16 +76,22 @@ pub fn segments(text: &str) -> Vec<Range<usize>> {
 impl CiallogcatApp {
     pub fn context(&mut self, i: usize) {
         let v = &mut self.view;
-        if !(v.base..v.end()).contains(&i) || v.context.is_some() || v.filtering() {
+        if !(v.base..v.end()).contains(&i) || v.filtering() {
             return;
         }
         let stride = self.cfg.row_height + 6.0;
-        v.context = Some(reading::Context {
-            rows: (v.base.max(i.saturating_sub(50))..v.end().min(i + 51)).collect(),
-            origin: i,
-            top: v.matches.get((v.scroll / stride) as usize).copied(),
-            fraction: v.scroll % stride,
-        });
+        let rows = (v.base.max(i.saturating_sub(50))..v.end().min(i + 51)).collect();
+        if let Some(context) = &mut v.context {
+            context.rows = rows;
+            context.origin = i;
+        } else {
+            v.context = Some(reading::Context {
+                rows,
+                origin: i,
+                top: v.matches.get((v.scroll / stride) as usize).copied(),
+                fraction: v.scroll % stride,
+            });
+        }
         v.select(i, false, false);
     }
     pub fn leave_context(&mut self) {
@@ -106,7 +115,6 @@ impl CiallogcatApp {
         let selected = v.selected.map(|i| i - v.base);
         if let Some(i) = v.entries.next_incident(selected) {
             let absolute = i + v.base;
-            self.leave_context();
             self.context(absolute);
             self.cfg.show_details = true;
             self.dirty();

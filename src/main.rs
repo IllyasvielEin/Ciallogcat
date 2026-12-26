@@ -309,19 +309,21 @@ impl CiallogcatApp {
     }
     fn switch(&mut self, serial: String) {
         if self.files.opened.is_some() || self.live.source.serial != serial {
+            if self.files.opened.is_some() || !self.live.source.serial.is_empty() {
+                self.cfg.filter.package.clear();
+            }
             self.live.request(Intent::Closed);
             self.files.opened = None;
             self.live.source = Default::default();
             self.live.source.serial = serial.clone();
             self.view.reset(LogStore::default(), true);
-            self.cfg.filter.package.clear();
         }
         self.live.device = Some(serial);
         self.live.packages();
         self.live.start();
     }
     fn choose(&mut self, serial: String) {
-        if self.files.busy() {
+        if self.files.busy() || self.live.device.as_ref() == Some(&serial) {
             return;
         }
         if self.files.opened.is_some()
@@ -1012,7 +1014,8 @@ impl CiallogcatApp {
                 self.files.cancel();
             }
         }
-        if let Some(op) = self.files.retry
+        if v.error.is_none()
+            && let Some(op) = self.files.retry
             && ui.small_button(tr!("修改路径重试…")).clicked()
         {
             self.focus_input = true;
@@ -1026,7 +1029,7 @@ impl CiallogcatApp {
                     v.copy.commit(ui.ctx(), message.clone());
                 }
             });
-            let dismiss = ui.small_button("×").clicked();
+            let dismiss = v.error.is_none() && ui.small_button("×").clicked();
             ui.add(egui::Label::new(message).truncate());
             if dismiss {
                 self.notice = None;

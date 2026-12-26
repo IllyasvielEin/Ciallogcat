@@ -90,7 +90,9 @@ impl CiallogcatApp {
     }
     pub fn file_allowed(&self, action: FileAction) -> bool {
         !self.files.busy()
-            && (action == Open || self.files.opened.is_some() || !self.view.entries.is_empty())
+            && (matches!(action, Open | SaveFirst)
+                || self.files.opened.is_some()
+                || !self.view.entries.is_empty())
             && (action != Export || (!self.view.busy() && self.view.error.is_none()))
     }
     pub fn submit_file(&mut self, action: FileAction, path: PathBuf) {

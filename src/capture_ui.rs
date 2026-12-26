@@ -66,7 +66,7 @@ impl ScopeDraft {
                     .desired_width(310.0)
                     .char_limit(29)
                     .hint_text(tr!(
-                        "2026-10-24 08:00:00.000 或 Unix 时间戳（秒，可带小数）"
+                        "2026-10-24 08:00:00.000 或 Unix 时间戳（秒，须带小数点）"
                     )),
             );
             ui.label(tr!(
@@ -216,6 +216,7 @@ impl Live {
             Status::Starting => tr!("正在启动 Logcat"),
             Status::Running(_) => tr!("实时 Logcat"),
             Status::Stopping(_) => tr!("正在停止并接收剩余日志"),
+            Status::Backoff(deadline, _) if *deadline <= Instant::now() => tr!("等待设备"),
             Status::Backoff(deadline, _) => tr!(
                 "%{seconds}s 后重连 %{retry}/3",
                 seconds = deadline
