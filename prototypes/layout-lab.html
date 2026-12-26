@@ -767,7 +767,15 @@
       localStorage.setItem("ciallogcat-layout-lab", JSON.stringify(state));
     }
 
+    function syncPause() {
+      const button = document.getElementById("pause-button");
+      button.classList.toggle("active", state.paused);
+      button.textContent = state.paused ? "继续" : "暂停";
+      document.getElementById("capture-status").textContent = state.paused ? "显示已冻结 · 仍在采集" : "采集中 · 820 条/秒";
+    }
+
     function syncControls() {
+      syncPause();
       document.documentElement.dataset.theme = state.theme;
       document.getElementById("layout-select").value = state.layout;
       document.getElementById("detail-select").value = state.detail;
@@ -986,11 +994,10 @@
     document.getElementById("copy-config").addEventListener("click", () => copyText(JSON.stringify({ layout: state.layout, theme: state.theme, density: state.density, detail: state.detail, wrap: state.wrap, columns: state.columns }, null, 2), "已复制布局配置"));
     document.getElementById("reset-config").addEventListener("click", () => { state = structuredClone(DEFAULT_STATE); persistState(); syncControls(); showToast("已恢复默认布局"); });
 
-    document.getElementById("pause-button").addEventListener("click", event => {
+    document.getElementById("pause-button").addEventListener("click", () => {
       state.paused = !state.paused;
-      event.currentTarget.classList.toggle("active", state.paused);
-      event.currentTarget.textContent = state.paused ? "继续" : "暂停";
-      document.getElementById("capture-status").textContent = state.paused ? "显示已冻结 · 仍在采集" : "采集中 · 820 条/秒";
+      persistState();
+      syncPause();
     });
     document.getElementById("mark-button").addEventListener("click", () => showToast("已插入本地时间标记"));
     document.getElementById("clear-button").addEventListener("click", () => showToast("原型不会真的清除日志"));
