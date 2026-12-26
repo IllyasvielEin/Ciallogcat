@@ -201,7 +201,10 @@ impl Collector {
         if let Some(i) = found {
             let g = &mut self.groups[i];
             g.occurrences += 1;
-            g.first_seq = g.first_seq.min(e.first_seq);
+            if e.first_seq < g.first_seq {
+                g.first_seq = e.first_seq;
+                g.first_observed_unix_ms = e.first_observed_unix_ms;
+            }
             g.last_seq = g.last_seq.max(e.last_seq);
             for pid in e.pids {
                 if !g.pids.contains(&pid) && g.pids.len() < 4 {

@@ -480,22 +480,37 @@ fn parse_devices(output: &str) -> Vec<DeviceInfo> {
             if line.is_empty() || line.starts_with("List of devices") || line.starts_with('*') {
                 return None;
             }
-            let mut fields = line.split_whitespace();
-            let serial = fields.next()?.to_owned();
-            let state = fields.next()?.to_owned();
-            let model = fields
-                .find_map(|field| field.strip_prefix("model:"))
-                .map(ToOwned::to_owned);
+            // The serial can contain spaces and overflow adb's 22-byte column.
+            // Read the trailing key:value fields backwards up to the state.
+            let mut head = line;
+            let mut model = None;
+            let (serial, state) = if let Some((serial, _)) = line.rsplit_once("no permissions")
+                && serial.ends_with(char::is_whitespace)
+            {
+                (serial.trim_end(), "no permissions")
+            } else {
+                loop {
+                    let (rest, field) = head.rsplit_once(char::is_whitespace)?;
+                    let rest = rest.trim_end();
+                    if let Some(name) = field.strip_prefix("model:") {
+                        model = Some(name.to_owned());
+                    } else if !field.contains(':') {
+                        break (rest, field);
+                    }
+                    head = rest;
+                }
+            };
+
             let transport = if serial.starts_with("emulator-") {
                 "Emulator"
-            } else if serial.contains(':') {
+            } else if serial.contains(':') || serial.ends_with("._adb-tls-connect._tcp") {
                 "Wi-Fi"
             } else {
                 "USB"
             };
             Some(DeviceInfo {
-                serial,
-                state,
+                serial: serial.to_owned(),
+                state: state.to_owned(),
                 model,
                 transport,
             })
