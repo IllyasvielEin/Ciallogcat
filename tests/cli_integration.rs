@@ -89,9 +89,16 @@ mod linux {
     const DIAG: &[&str] = &["diagnose", "--serial=TEST-USB"];
     fn fixture() -> Sandbox {
         let s = Sandbox::new();
-        let adb = s.path("fake adb");
-        fs::write(&adb, include_bytes!("fixtures/fake_adb.py")).unwrap();
-        fs::set_permissions(adb, fs::Permissions::from_mode(0o700)).unwrap();
+        // A sibling process can inherit an open writer until exec, causing
+        // ETXTBSY if we create a fresh executable in every sandbox.
+        std::os::unix::fs::symlink(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../tests/fixtures/fake_adb.py"
+            ),
+            s.path("fake adb"),
+        )
+        .unwrap();
         s
     }
     fn trace(s: &Sandbox) -> Vec<Value> {

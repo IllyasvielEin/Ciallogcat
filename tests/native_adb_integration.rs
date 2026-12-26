@@ -67,8 +67,8 @@ impl Sandbox {
             .join("target/native-adb-integration")
             .join(uuid::Uuid::new_v4().to_string());
         fs::create_dir_all(root.join("trace")).unwrap();
-        let adb = root.join(format!("fake adb{}", std::env::consts::EXE_SUFFIX));
-        fs::copy(fixture(), &adb).unwrap();
+        // Only the executable is shared. Config, traces and sessions stay local.
+        let adb = fixture().to_owned();
         Self {
             root,
             adb,

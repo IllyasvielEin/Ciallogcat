@@ -8,35 +8,6 @@ use std::time::{Duration, Instant};
 const FILE: &str = "capture.jsonl";
 const SERIAL: &str = "TEST-USB";
 
-// Use the repository fixture for discovery, ps and diagnostics. For logcat, a
-// finite dump reads our threadtime input. Live data waits for the test action,
-// so it cannot race the initial mark even on a slow runner.
-const ADB: &str = r#"#!/usr/bin/env python3
-from pathlib import Path
-import os, runpy, sys, time
-
-root = Path(__file__).parent
-if sys.argv[1:4] == ['-s', 'TEST-USB', 'logcat']:
-    if '-d' in sys.argv:
-        sys.stdout.buffer.write((root / 'threadtime').read_bytes())
-    else:
-        (root / 'adb.pid').write_text(str(os.getpid()))
-        deadline = time.monotonic() + 35
-        while not (root / 'release').exists() and time.monotonic() < deadline:
-            time.sleep(.01)
-        print('10-23 12:00:00.001 4343 4344 I Shop: opening cart', flush=True)
-        print('10-23 12:00:00.002 4343 4344 E OkHttp: checkout timeout', flush=True)
-        if os.name == 'nt':
-            # The CLI stops the .cmd launcher. Release its pipes when it exits.
-            import _winapi
-            parent = _winapi.OpenProcess(0x00100000, False, os.getppid())
-            _winapi.WaitForSingleObject(parent, 35000)
-        else:
-            time.sleep(max(0, deadline - time.monotonic()))
-else:
-    runpy.run_path(str(root / 'fake_adb.py'), run_name='__main__')
-"#;
-
 struct Sandbox {
     root: PathBuf,
     adb: PathBuf,
@@ -48,20 +19,18 @@ impl Sandbox {
     fn new() -> Self {
         let root = std::env::temp_dir().join(format!("ciallogcat-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&root).unwrap();
-        fs::write(
-            root.join("fake_adb.py"),
-            include_bytes!("fixtures/fake_adb.py"),
-        )
-        .unwrap();
         let adb = root.join("adb.py");
-        fs::write(&adb, ADB).unwrap();
+        let fixtures = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures"));
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&adb, fs::Permissions::from_mode(0o700)).unwrap();
+            std::os::unix::fs::symlink(fixtures.join("agent_adb.py"), &adb).unwrap();
+            std::os::unix::fs::symlink(fixtures.join("fake_adb.py"), root.join("fake_adb.py"))
+                .unwrap();
         }
         #[cfg(windows)]
         let adb = {
+            fs::copy(fixtures.join("agent_adb.py"), &adb).unwrap();
+            fs::copy(fixtures.join("fake_adb.py"), root.join("fake_adb.py")).unwrap();
             let cmd = root.join("adb.cmd");
             fs::write(&cmd, "@python \"%~dp0adb.py\" %*\r\n").unwrap();
             cmd
