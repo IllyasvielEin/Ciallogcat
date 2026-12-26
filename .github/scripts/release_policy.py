@@ -84,8 +84,8 @@ def validate_assets(directory: Path, plan: dict) -> list[Path]:
         if path.name.endswith(".sha256"):
             package = path.with_name(path.name.removesuffix(".sha256"))
             # One digest, one exact basename; no paths, wildcards or extra lines.
-            checksum = path.read_text(encoding="utf-8")
-            if checksum != f"{digest(package)}  {package.name}\n":
+            checksum = path.read_bytes()
+            if checksum != f"{digest(package)}  {package.name}\n".encode("utf-8"):
                 raise ValueError(f"invalid SHA-256 file: {path.name}")
     return paths
 
