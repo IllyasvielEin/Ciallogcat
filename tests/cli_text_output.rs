@@ -61,6 +61,49 @@ fn clocks_and_formats_are_independent_of_record_filters() {
 }
 
 #[test]
+fn repeated_milliseconds_never_reuse_device_text_or_a_different_host_time() {
+    let s = Sandbox::new();
+    let mut rows = [Some(42), Some(42), None, None, Some(41), Some(42)]
+        .into_iter()
+        .enumerate()
+        .map(|(i, ms)| row(i as u64 + 1, "test", ms))
+        .collect::<Vec<_>>();
+    for (i, r) in rows.iter_mut().enumerate() {
+        r["device_time"]["text"] = format!("d{i}").into();
+    }
+    let file = s.file(&rows);
+    let args = [
+        "query",
+        "--file",
+        &file,
+        "--format=text",
+        "--all",
+        "--time-format=epoch",
+    ];
+    let plain = s.run(&args);
+    let both = s.run(&[&args[..], &["--display-time=both"]].concat());
+    for out in [&plain, &both] {
+        out.success();
+        assert_eq!(out.stdout.lines().count(), 6);
+        for (line, prefix) in out.stdout.lines().zip([
+            "0.042",
+            "0.042",
+            "[received-time-unavailable",
+            "[received-time-unavailable",
+            "0.041",
+            "0.042",
+        ]) {
+            assert!(line.starts_with(prefix), "{line}");
+        }
+    }
+    for (i, line) in both.stdout.lines().enumerate() {
+        assert!(line.contains(&format!(" | [device-text=\"d{i}\"")));
+    }
+    assert!(plain.stdout.contains("device-text=\"d2\""));
+    assert!(plain.stdout.contains("device-text=\"d3\""));
+}
+
+#[test]
 fn unavailable_clocks_structural_rows_and_line_terminators_are_explicit() {
     let s = Sandbox::new();
     let file = s.file(&[

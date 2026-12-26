@@ -13,6 +13,7 @@ pub(super) struct Text {
     zone: Option<TimeZone>,
     width: usize,
     truncated: u64,
+    last_received: Option<(u64, String)>,
 }
 
 impl Text {
@@ -36,19 +37,34 @@ impl Text {
             zone,
             width: a.number("process-width", 32, 0, 4096)? as usize,
             truncated: 0,
+            last_received: None,
         })
     }
     pub fn summary(&self) -> Value {
         json!({"display_time":self.display,"time_format":self.format,"process_width":self.width,"process_names_truncated":self.truncated})
     }
-    fn received(&self, e: &LogEntry) -> String {
+    fn write_received(&mut self, out: &mut impl Write, e: &LogEntry) -> io::Result<()> {
         let Some(ms) = e.provenance.and_then(|p| p.observed_unix_ms) else {
             return if self.explicit || e.log_fields().is_none() {
-                "[received-time-unavailable]".into()
+                out.write_all(b"[received-time-unavailable]")
             } else {
-                format!("[received-time-unavailable; device-text={:?}]", e.time)
+                write!(out, "[received-time-unavailable; device-text={:?}]", e.time)
             };
         };
+        // Rows from one burst often share a millisecond. The timezone and
+        // presentation are fixed for this stream, but device text can vary.
+        if let Some((last, text)) = &self.last_received
+            && *last == ms
+        {
+            return out.write_all(text.as_bytes());
+        }
+        let text = self.received(ms);
+        out.write_all(text.as_bytes())?;
+        self.last_received = Some((ms, text));
+        Ok(())
+    }
+
+    fn received(&self, ms: u64) -> String {
         let epoch = || format!("{}.{:03}", ms / 1000, ms % 1000);
         let label = if self.explicit {
             " [received; host-observation]"
@@ -79,23 +95,28 @@ impl Text {
         format!("{}{label}{note}", z.strftime(pattern))
     }
     pub fn write(&mut self, out: &mut impl Write, e: &LogEntry) -> Result<()> {
-        let device = || {
+        if self.display != "device" {
+            self.write_received(out, e)?;
+        }
+        if self.display == "both" {
+            out.write_all(b" | ")?;
+        }
+        if self.display != "received" {
             if e.time.is_empty() {
-                "[device-time-unavailable]".into()
+                out.write_all(b"[device-time-unavailable]")?;
             } else {
-                format!("[device-text={:?}; no-absolute-time; unconverted]", e.time)
+                write!(
+                    out,
+                    "[device-text={:?}; no-absolute-time; unconverted]",
+                    e.time
+                )?;
             }
-        };
-        let time = match self.display.as_str() {
-            "device" => device(),
-            "both" => format!("{} | {}", self.received(e), device()),
-            _ => self.received(e),
-        };
+        }
         if let Some(f) = e.log_fields() {
             let (name, short) = process_field(f.process_name(), self.width);
             write!(
                 out,
-                "{time} {:>5} {:>5} {} {name} {}: ",
+                " {:>5} {:>5} {} {name} {}: ",
                 f.pid,
                 f.tid,
                 f.level.short(),
@@ -103,7 +124,7 @@ impl Text {
             )?;
             self.truncated += short as u64;
         } else {
-            write!(out, "{time} [{}] ", e.kind.label())?;
+            write!(out, " [{}] ", e.kind.label())?;
         }
         out.write_all(e.message.as_bytes())?;
         if !e.message.ends_with('\n') {
