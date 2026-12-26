@@ -209,8 +209,9 @@ mod tests {
     fn large_and_small_records_honor_cancellation() {
         for size in [1, 128 * 1024] {
             let mut logs = LogStore::default();
+            let row = LogEntry::marker("x".repeat(size));
             for _ in 0..512 {
-                logs.push(LogEntry::marker("x".repeat(size)));
+                logs.push(row.clone());
             }
             assert!(
                 scan(

@@ -276,8 +276,9 @@ fn ui_snapshots() {
             setup: |app| {
                 app.page = 2;
                 app.dialog = Some(Dialog::Settings);
+                let row = LogEntry::marker("x".repeat(128 * 1024));
                 for _ in 0..144 {
-                    append(app, LogEntry::marker("x".repeat(128 * 1024)));
+                    append(app, row.clone());
                 }
                 app.draft = 16;
             },

@@ -263,9 +263,11 @@ mod tests {
     fn byte_budget_evicts_large_logs_before_small_logs() {
         let mut small = LogStore::default();
         let mut large = LogStore::default();
+        // The budget accounts for each row even when its text is shared.
+        let big = LogEntry::marker("x".repeat(32 * 1024));
         for _ in 0..100 {
             small.push(LogEntry::marker("tiny"));
-            large.push(LogEntry::marker("x".repeat(32 * 1024)));
+            large.push(big.clone());
         }
         let budget = 512 * 1024;
         assert_eq!(small.trim_to_bytes(budget), 0);
