@@ -17,6 +17,7 @@ import uuid
 
 
 POLL_SECONDS = 0.1
+CLEANUP_RESERVE_SECONDS = 3
 TERMINAL = {"completed", "failed", "abandoned"}
 
 
@@ -296,9 +297,9 @@ def run(args):
             raise ValueError(f"{name.replace('_', '-')} must be in {low}..{high}")
     # Include an after-action status command and executor cleanup allowance.
     if (args.ready_timeout + args.action_timeout + args.failure_tail_secs
-            + args.command_timeout + 3 >= args.duration_secs):
+            + args.command_timeout + CLEANUP_RESERVE_SECONDS >= args.duration_secs):
         raise ValueError("duration-secs must exceed ready-timeout + action-timeout + "
-                         "failure-tail-secs + command-timeout + 3 seconds cleanup reserve")
+                         f"failure-tail-secs + command-timeout + {CLEANUP_RESERVE_SECONDS} seconds cleanup reserve")
     if len(args.query.encode("utf-8")) > 4096:
         raise ValueError("query must not exceed 4096 UTF-8 bytes")
 
@@ -371,7 +372,13 @@ def run(args):
         problem(stage, error)
     finally:
         if cleanup and session is None:
+            # start can be interrupted between spawning the worker and its
+            # first status publication. Bound recovery by the cleanup reserve.
+            deadline = time.monotonic() + CLEANUP_RESERVE_SECONDS
             session = published_session(start_id)
+            while session is None and (left := deadline - time.monotonic()) > 0:
+                time.sleep(min(POLL_SECONDS, left))
+                session = published_session(start_id)
             if session is not None:
                 report["session_dir"] = str(session)
         cleanup = cleanup and session is not None and session.is_dir()

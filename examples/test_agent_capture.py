@@ -152,6 +152,42 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(argv[argv.index("--cursor") + 1], "baseline")
         self.assertEqual(report["evidence"]["warnings"], [{"code": "package_unresolved", "records": 1}])
 
+    def test_interrupted_auto_start_waits_for_first_publication(self):
+        self.args.session_dir = None
+        self.session = Path(self.temp.name) / "ciallogcat-00000000-0000-4000-8000-000000000002"
+        self.start_error = KeyboardInterrupt()
+        self.pages = [page(state="completed")]
+        sleep = self.clock.sleep
+
+        def publish_after_poll(duration):
+            sleep(duration)
+            start = self.calls[0][1]
+            published = status(start_id=start[start.index("--start-id") + 1],
+                               session_dir=str(self.session))
+            (self.session / "status.json").write_text(json.dumps(published))
+
+        with (patch.object(tempfile, "tempdir", self.temp.name),
+              patch.object(self.clock, "sleep", publish_after_poll)):
+            code, report = self.run_workflow()
+        self.assertEqual(code, 1)
+        self.assertEqual(report["session_dir"], str(self.session))
+        self.assertIsNone(self.action_at)
+        self.assertEqual([verb for verb, _, _ in self.calls], ["start", "stop", "query"])
+        start, stop = (call[1] for call in self.calls[:2])
+        self.assertEqual(stop[stop.index("--if-start-id") + 1],
+                         start[start.index("--start-id") + 1])
+
+    def test_interrupted_auto_start_without_publication_has_a_deadline(self):
+        self.args.session_dir = None
+        self.start_error = KeyboardInterrupt()
+        before = self.clock.now
+        with patch.object(tempfile, "tempdir", self.temp.name):
+            code, report = self.run_workflow()
+        self.assertEqual(code, 1)
+        self.assertIsNone(report["session_dir"])
+        self.assertEqual([verb for verb, _, _ in self.calls], ["start"])
+        self.assertTrue(0 < self.clock.now - before <= 3)
+
     def test_interrupted_auto_start_stops_the_published_worker(self):
         self.args.session_dir = None
         self.pages = [page(state="completed")]
