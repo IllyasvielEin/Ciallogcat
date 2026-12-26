@@ -31,7 +31,7 @@ pub(super) struct Config {
 pub(super) fn execute(cmd: &str, path: Option<String>, config: Config) -> Result<()> {
     let mut dir = PathBuf::new();
     let sink: Box<dyn Write + Send> = match (cmd, path.as_deref()) {
-        ("start", _) => return start(path),
+        ("start", _) => return start(path, config.start_id),
         ("__worker", Some(path)) => {
             dir = std::path::absolute(path)?;
             if !dir.symlink_metadata()?.is_dir() {
@@ -66,7 +66,7 @@ pub(super) fn execute(cmd: &str, path: Option<String>, config: Config) -> Result
     result
 }
 
-fn start(specified: Option<String>) -> Result<()> {
+fn start(specified: Option<String>, start_id: Option<SessionId>) -> Result<()> {
     let mut cmd = Command::new(std::env::current_exe()?);
     cmd.arg("__worker").args(std::env::args_os().skip(2));
     let path = specified.map(PathBuf::from).unwrap_or_else(|| {
@@ -104,11 +104,19 @@ fn start(specified: Option<String>) -> Result<()> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()?;
+    let worker_pid = worker.id();
+    let read_worker = || {
+        let status = read(&dir)?;
+        if status.worker_pid != worker_pid || (start_id.is_some() && status.start_id != start_id) {
+            return Err(error("invalid_session", "worker identity changed", 3));
+        }
+        Ok(status)
+    };
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut exited = false;
     loop {
         if dir.join("status.json").is_file() {
-            let status = read(&dir)?;
+            let status = read_worker()?;
             if status.state == "failed" {
                 return Err(error("adb_error", status.error.unwrap_or_default(), 4));
             }
@@ -136,8 +144,7 @@ fn start(specified: Option<String>) -> Result<()> {
             continue;
         }
         if Instant::now() >= deadline {
-            let message = if let Ok(status) = read(&dir)
-                && status.worker_pid == worker.id()
+            let message = if let Ok(status) = read_worker()
                 && let Some(id) = status.session_id
                 && new_file(&session_management::stop_path(&dir, id)).is_ok()
             {

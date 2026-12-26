@@ -81,9 +81,30 @@ fn canonical_regex_wins_over_alias_across_save() {
 }
 
 #[test]
+fn nested_regex_alias_keeps_all_saved_filters() {
+    run_worker("nested-regex-alias");
+}
+
+#[test]
 #[ignore = "internal worker; outer test provides an isolated environment and deadline"]
 fn config_worker() {
     let mode = env::var("CIALLOGCAT_CONFIG_TEST_MODE").unwrap();
+    if mode == "nested-regex-alias" {
+        let path = config_path().unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            path,
+            r#"{"saved_filters":[{"name":"A","regex":true,"use_regex":false},{"name":"B"}]}"#,
+        )
+        .unwrap();
+        AppConfig::load().save().unwrap();
+        let filters = AppConfig::load().saved_filters;
+        assert_eq!(filters.len(), 2);
+        assert_eq!(filters[0].name, "A");
+        assert!(filters[0].filter.regex);
+        assert_eq!(filters[1].name, "B");
+        return;
+    }
     if mode == "regex-alias" {
         let path = config_path().unwrap();
         fs::create_dir_all(path.parent().unwrap()).unwrap();

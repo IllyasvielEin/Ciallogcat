@@ -196,7 +196,10 @@ pub(super) mod start_race {
             assert!(Instant::now() < deadline);
             thread::sleep(Duration::from_millis(1));
         }
-        if dir.parent().unwrap().join("exit-running").exists() {
+        let root = dir.parent().unwrap();
+        let running = root.join("exit-running").exists();
+        let foreign_pid = root.join("foreign-pid").exists();
+        if running || foreign_pid || root.join("foreign-start-id").exists() {
             let header =
                 DocumentHeader::live(SessionId::new_v4(), "TEST".into(), LogBuffer::defaults());
             let mut data = Vec::new();
@@ -205,11 +208,13 @@ pub(super) mod start_race {
             fs::write(dir.join("logs.jsonl"), data).unwrap();
             Status {
                 kind: "status".into(),
+                worker_pid: if foreign_pid { 0 } else { std::process::id() },
+                start_id: Some(SessionId::nil()),
                 session_dir: dir,
                 session_id: Some(header.session_id),
                 artifact_id: Some(header.artifact_id),
                 record_schema_version: document::SCHEMA_VERSION,
-                state: "running".into(),
+                state: if running { "running" } else { "completed" }.into(),
                 readiness: Some("adb_process_started".into()),
                 bytes,
                 visible_end: Position {
@@ -222,8 +227,15 @@ pub(super) mod start_race {
             .unwrap();
             std::process::exit(1);
         }
-        let config = Config {
-            start_id: None,
+        let config = config(&dir, None);
+        if let Err(e) = execute("__worker", Some(dir.to_str().unwrap().into()), config) {
+            std::process::exit(e.exit);
+        }
+    }
+
+    fn config(dir: &Path, start_id: Option<SessionId>) -> Config {
+        Config {
+            start_id,
             adb: dir.parent().unwrap().join("adb"),
             serial: "TEST-USB".into(),
             buffers: LogBuffer::defaults(),
@@ -231,9 +243,28 @@ pub(super) mod start_race {
             duration_secs: 5,
             max_entries: 100,
             max_bytes: 65536,
-        };
-        if let Err(e) = execute("__worker", Some(dir.to_str().unwrap().into()), config) {
-            std::process::exit(e.exit);
+        }
+    }
+
+    #[test]
+    fn start_rejects_foreign_worker_or_launch() {
+        for (fixture, expected) in [
+            ("foreign-pid", None),
+            ("foreign-start-id", Some(SessionId::new_v4())),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            fs::write(root.path().join(fixture), []).unwrap();
+            let dir = root.path().join(SESSION);
+            let result = execute(
+                "start",
+                Some(dir.to_str().unwrap().into()),
+                config(&dir, expected),
+            );
+            let status = read(&dir).unwrap();
+            assert_eq!(status.state, "completed");
+            assert!(query::mark(&dir, &status).is_ok());
+            let err = result.unwrap_err();
+            assert_eq!((err.code, err.exit), ("invalid_session", 3), "{fixture}");
         }
     }
 
@@ -242,7 +273,7 @@ pub(super) mod start_race {
         let root = tempfile::tempdir().unwrap();
         fs::write(root.path().join("exit-running"), []).unwrap();
         let dir = root.path().join(SESSION);
-        let result = start(Some(dir.to_str().unwrap().into()));
+        let result = start(Some(dir.to_str().unwrap().into()), None);
         let status = read(&dir).unwrap();
         assert_eq!(status.state, "running");
         assert!(query::mark(&dir, &status).is_ok());
@@ -266,7 +297,7 @@ pub(super) mod start_race {
         .unwrap();
         fs::set_permissions(&adb, fs::Permissions::from_mode(0o700)).unwrap();
         let dir = root.path().join(SESSION);
-        let result = start(Some(dir.to_str().unwrap().into()));
+        let result = start(Some(dir.to_str().unwrap().into()), None);
         let status = read(&dir).unwrap();
         assert_eq!(status.state, "completed");
         assert_eq!(status.entries, 3);
@@ -278,7 +309,7 @@ pub(super) mod start_race {
     fn start_observes_worker_adb_error_between_polls() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join(SESSION);
-        let result = start(Some(dir.to_str().unwrap().into()));
+        let result = start(Some(dir.to_str().unwrap().into()), None);
         let status = read(&dir).unwrap();
         assert_eq!(status.state, "failed");
         let message = status.error.unwrap();

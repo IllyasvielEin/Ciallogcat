@@ -105,16 +105,25 @@ impl AppConfig {
         };
         let mut config: Self = serde_json::from_str(&contents)
             .or_else(|_| {
+                use serde_json::{Map, Value};
+
                 // Retry independent preferences against the same schema (including
                 // flattened filters) so saving won't reset unrelated settings.
-                let mut fields: serde_json::Map<String, serde_json::Value> =
-                    serde_json::from_str(&contents)?;
+                let mut fields: Map<String, Value> = serde_json::from_str(&contents)?;
+                let prefer_regex = |filter: &mut Map<String, Value>| {
+                    if filter.contains_key("regex") {
+                        filter.remove("use_regex");
+                    }
+                };
+                if let Some(Value::Array(filters)) = fields.get_mut("saved_filters") {
+                    for filter in filters.iter_mut().filter_map(Value::as_object_mut) {
+                        prefer_regex(filter);
+                    }
+                }
                 fields.retain(|key, value| {
                     serde_json::from_value::<Self>(serde_json::json!({key: value})).is_ok()
                 });
-                if fields.contains_key("regex") {
-                    fields.remove("use_regex");
-                }
+                prefer_regex(&mut fields);
                 serde_json::from_value(fields.into())
             })
             .unwrap_or_default();
