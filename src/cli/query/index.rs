@@ -278,25 +278,28 @@ pub(super) fn plan(src: &mut Source, f: &Filter, crash: bool, from: u64) -> Opti
     }
     let bits = literal(f);
     let spec = &f.spec;
-    // Prefer a selective posting; the shared predicate always checks the rest.
-    let prefix = if crash {
-        'c'
-    } else if f.pid.is_some() {
-        'p'
-    } else if !spec.package.is_empty() {
-        'a'
-    } else if !spec.tag_include.is_empty() || !spec.tag_exclude.is_empty() {
-        't'
-    } else if spec.min_level > Level::Verbose {
-        'l'
+    let mut prefixes = Vec::new();
+    if crash {
+        prefixes.push('c');
     } else {
-        ' '
-    };
+        if f.pid.is_some() {
+            prefixes.push('p');
+        }
+        if !spec.package.is_empty() {
+            prefixes.push('a');
+        }
+        if !spec.tag_include.is_empty() || !spec.tag_exclude.is_empty() {
+            prefixes.push('t');
+        }
+        if spec.min_level > Level::Verbose {
+            prefixes.push('l');
+        }
+    }
     let time = f.timed() && f.basis == "received";
-    if (crash && f.timed()) || (prefix == ' ' && bits.is_empty() && !time) {
+    if (crash && f.timed()) || (prefixes.is_empty() && bits.is_empty() && !time) {
         return None;
     }
-    let accepts = |key: &str| match prefix {
+    let accepts = |prefix, key: &str| match prefix {
         'c' => true,
         'p' => key.parse::<u32>().ok() == f.pid,
         'a' => package_owns_process(&spec.package, key),
@@ -357,26 +360,57 @@ pub(super) fn plan(src: &mut Source, f: &Filter, crash: bool, from: u64) -> Opti
                 }
                 Ok(buf)
             };
-            let mut candidates = vec![prefix == ' '; d.rows];
-            for (name, region) in d.postings {
-                let unresolved = name == "?" && !f.package.is_empty();
-                if !unresolved && !name.strip_prefix(prefix).is_some_and(accepts) {
-                    continue;
-                }
-                let list = section(&mut file, region)?;
+            let posting = |file: &mut File, region| {
+                let list = section(file, region)?;
                 if !list.len().is_multiple_of(4) {
                     return Err(bad());
                 }
-                for n in list.as_chunks::<4>().0 {
-                    let i = int(n) as usize;
-                    if unresolved {
-                        let idx = begin + i as u64;
-                        if idx >= from && idx < src.count {
-                            plan.unresolved.push(idx);
-                        }
-                    } else {
-                        *candidates.get_mut(i).ok_or_else(bad)? = true;
+                Ok(list)
+            };
+            if !f.package.is_empty()
+                && let Some(&region) = d.postings.get("?")
+            {
+                for n in posting(&mut file, region)?.as_chunks::<4>().0 {
+                    let idx = begin + u64::from(int(n));
+                    if idx >= from && idx < src.count {
+                        plan.unresolved.push(idx);
                     }
+                }
+            }
+            // Each byte counts the predicates this row passed, in order.
+            // The shared matcher still checks every candidate after decoding.
+            let mut candidates = vec![0u8; d.rows];
+            let mut required = 0;
+            let mut remaining = d.rows;
+            for &prefix in &prefixes {
+                let lists = d.postings.iter().filter_map(|(name, &region)| {
+                    accepts(prefix, name.strip_prefix(prefix)?).then_some(region)
+                });
+                // A broad secondary filter can cost more seeks than there
+                // are rows left, or more bytes than their estimated log data.
+                if required != 0 {
+                    let budget = (src.bytes / src.count).saturating_mul(remaining as u64);
+                    let mut bytes = 0;
+                    if lists.clone().enumerate().any(|(i, (_, n, _))| {
+                        bytes += n as u64;
+                        i >= remaining || bytes > budget
+                    }) {
+                        continue;
+                    }
+                }
+                remaining = 0;
+                for region in lists {
+                    for n in posting(&mut file, region)?.as_chunks::<4>().0 {
+                        let passed = candidates.get_mut(int(n) as usize).ok_or_else(bad)?;
+                        if *passed == required {
+                            *passed += 1;
+                            remaining += 1;
+                        }
+                    }
+                }
+                required += 1;
+                if remaining == 0 {
+                    break;
                 }
             }
             let width = d.rows.div_ceil(BLOCK * 8);
@@ -402,7 +436,7 @@ pub(super) fn plan(src: &mut Source, f: &Filter, crash: bool, from: u64) -> Opti
                 {
                     continue;
                 }
-                if !candidates[first..first + n].contains(&true)
+                if !candidates[first..first + n].contains(&required)
                     || blocks[first / 64..(first + n).div_ceil(64)]
                         .iter()
                         .all(|&b| b == 0)
@@ -416,7 +450,7 @@ pub(super) fn plan(src: &mut Source, f: &Filter, crash: bool, from: u64) -> Opti
                 for (k, slot) in data.as_chunks::<24>().0.iter().enumerate() {
                     let i = first + k;
                     let ordinal = begin + i as u64;
-                    if !candidates[i]
+                    if candidates[i] != required
                         || ordinal < from
                         || ordinal >= src.count
                         || blocks[i / 64] & (1 << (i / BLOCK % 8)) == 0

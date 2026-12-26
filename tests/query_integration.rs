@@ -545,3 +545,38 @@ fn indexed_paginated_package_query_counts_unresolved_per_page() {
     assert_eq!(scan_counts, vec![1, 0, 1]);
     assert_eq!(idx_counts, scan_counts);
 }
+
+#[test]
+fn indexed_metadata_filters_narrow_each_other_before_scan_limits() {
+    let s = Sandbox::new();
+    let file = s.file(&indexed_rows());
+    let args = [
+        "query",
+        "--file",
+        &file,
+        "--pid=1",
+        "--tag=App",
+        "--tag-exclude=Disk",
+        "--min-level=W",
+        "--package=io.app",
+    ];
+    let expected = s.ok(&args);
+    let count = seqs(&expected).len();
+    assert!(count > 1);
+    let limited = s.ok(&[
+        &args[..],
+        &["--index", "--max-scan-records", &count.to_string()],
+    ]
+    .concat());
+    assert_eq!(limited["scan"]["indexed"], true);
+    assert_eq!(seqs(&limited), seqs(&expected));
+    assert_eq!(limited["scan"]["records"], count);
+    let rest = s.ok(&[&args[..], &["--index", "--cursor", cursor(&limited)]].concat());
+    assert!(seqs(&rest).is_empty());
+    assert_eq!(rest["complete"], true);
+    let unresolved = |page: &Value| page["warnings"][0]["records"].as_u64().unwrap_or(0);
+    assert_eq!(
+        unresolved(&limited) + unresolved(&rest),
+        unresolved(&expected)
+    );
+}
