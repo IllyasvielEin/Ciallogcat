@@ -117,9 +117,20 @@ pub(super) fn manage(cmd: &str, mut a: Args) -> Result<()> {
         return emit(&read(&dir)?);
     }
     let deadline = Instant::now() + Duration::from_secs(a.number("wait-secs", 10, 1, 30)?);
+    let expected = a
+        .take("if-session-id")
+        .map(|id| SessionId::parse_str(&id).map_err(usage))
+        .transpose()?;
     let force = a.has("force");
     a.done()?;
-    let mut status = read(&dir)?;
+    let read_session = || {
+        let status = read(&dir)?;
+        if expected.is_some() && status.session_id != expected {
+            return Err(bad("session identity changed"));
+        }
+        Ok(status)
+    };
+    let mut status = read_session()?;
     if status.terminal() {
         return emit(&status);
     }
@@ -131,7 +142,7 @@ pub(super) fn manage(cmd: &str, mut a: Args) -> Result<()> {
     }
     loop {
         std::thread::sleep(Duration::from_millis(25));
-        status = read(&dir)?;
+        status = read_session()?;
         if status.terminal() {
             return emit(&status);
         }
@@ -154,7 +165,7 @@ pub(super) fn manage(cmd: &str, mut a: Args) -> Result<()> {
     let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
     serde_json::to_writer(&mut temp, &status)?;
     temp.as_file().sync_all()?;
-    let current = read(&dir)?;
+    let current = read_session()?;
     if current.terminal() {
         return emit(&current);
     }
@@ -163,5 +174,5 @@ pub(super) fn manage(cmd: &str, mut a: Args) -> Result<()> {
     {
         return Err(e.error.into());
     }
-    emit(&read(&dir)?)
+    emit(&read_session()?)
 }

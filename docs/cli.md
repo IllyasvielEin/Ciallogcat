@@ -100,10 +100,11 @@ ciallogcat-cli status --session-dir DIR
 ```
 
 ```text
-ciallogcat-cli stop --session-dir DIR [--wait-secs 10] [--force]
+ciallogcat-cli stop --session-dir DIR [--if-session-id UUID] [--wait-secs 10] [--force]
 ```
 
-Always request `stop` in cleanup. The wait range is 1–30 seconds. A stale
+Pass the `session_id` from `start` to `--if-session-id` to prevent cleanup
+from stopping a different session at the same path. The wait range is 1–30 seconds. A stale
 heartbeat leaves the worker state unknown. If normal shutdown times out,
 `--force` freezes the last published prefix as `abandoned`. It never signals
 a PID from disk. Check `worker_exit_confirmed` before assuming cleanup succeeded.

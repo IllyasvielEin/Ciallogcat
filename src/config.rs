@@ -103,7 +103,18 @@ impl AppConfig {
                 ..Default::default()
             };
         };
-        let mut config: Self = serde_json::from_str(&contents).unwrap_or_default();
+        let mut config: Self = serde_json::from_str(&contents)
+            .or_else(|_| {
+                // Retry independent preferences against the same schema (including
+                // flattened filters) so saving won't reset unrelated settings.
+                let mut fields: serde_json::Map<String, serde_json::Value> =
+                    serde_json::from_str(&contents)?;
+                fields.retain(|key, value| {
+                    serde_json::from_value::<Self>(serde_json::json!({key: value})).is_ok()
+                });
+                serde_json::from_value(fields.into())
+            })
+            .unwrap_or_default();
         // An existing file without the field predates the language setting.
         config.language.get_or_insert_with(Language::legacy);
         config.row_height = config.row_height.clamp(21.0, 34.0);

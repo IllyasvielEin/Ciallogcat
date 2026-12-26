@@ -85,6 +85,12 @@ fn start(specified: Option<String>) -> Result<()> {
         io::ErrorKind::AlreadyExists => error("session_exists", e, 3),
         _ => e.into(),
     })?;
+    // Let a caller interrupted before readiness prove it won directory creation.
+    if let Ok(id) = std::env::var("CIALLOGCAT_START_ID") {
+        let id = SessionId::parse_str(&id).map_err(usage)?;
+        new_file(&dir.join(format!("start-{id}")))?;
+        cmd.env_remove("CIALLOGCAT_START_ID");
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -103,6 +109,7 @@ fn start(specified: Option<String>) -> Result<()> {
         .stderr(Stdio::null())
         .spawn()?;
     let deadline = Instant::now() + Duration::from_secs(10);
+    let mut exited = false;
     loop {
         if dir.join("status.json").is_file() {
             let status = read(&dir)?;
@@ -115,10 +122,15 @@ fn start(specified: Option<String>) -> Result<()> {
                 return emit(&response);
             }
         }
+        if exited {
+            return Err(error("session_failed", "worker ended before readiness", 3));
+        }
         #[cfg(test)]
         tests::start_race::finish_after_status_check(&dir, &mut worker);
         if worker.try_wait()?.is_some() {
-            return Err(error("session_failed", "worker ended before readiness", 3));
+            // The worker may have published its final status since our read.
+            exited = true;
+            continue;
         }
         if Instant::now() >= deadline {
             let _ = new_file(&dir.join("stop"));

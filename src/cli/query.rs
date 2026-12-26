@@ -316,7 +316,7 @@ pub(super) fn run(cmd: &str, mut a: Args) -> Result<()> {
     let mut out = BufWriter::with_capacity(65536, io::stdout().lock());
     let mut rows = Vec::new();
     let mut left = budget.response - 2560;
-    let mut matched = 0;
+    let mut returned = 0;
     let mut unresolved = 0;
     let mut reads = 0;
     let mut scanned = 0;
@@ -326,7 +326,7 @@ pub(super) fn run(cmd: &str, mut a: Args) -> Result<()> {
     let first = cursor.at;
     let mut stop = "upper_bound";
     let mut used_index = false;
-    loop {
+    let matched = loop {
         let plan = indexed
             .then(|| index::plan(&mut src, &f, crash, cursor.seen))
             .flatten();
@@ -399,8 +399,8 @@ pub(super) fn run(cmd: &str, mut a: Args) -> Result<()> {
                     stop = "response_bytes";
                     break;
                 }
-                if !crash || collector.has_candidate() {
-                    matched += 1;
+                if !crash {
+                    returned += 1;
                 }
             }
             if plan.is_none() && row.is_unresolved_process() {
@@ -411,7 +411,7 @@ pub(super) fn run(cmd: &str, mut a: Args) -> Result<()> {
             cursor.filter = fingerprint;
             scanned += 1;
             bytes += len;
-            if !crash && !all && matched >= limit && next < src.end.offset {
+            if !all && returned >= limit && next < src.end.offset {
                 stop = "limit";
                 break;
             }
@@ -425,18 +425,20 @@ pub(super) fn run(cmd: &str, mut a: Args) -> Result<()> {
         {
             return Err(invalid("footer or status disagrees with scanned records"));
         }
+        // A later Process: line in this batch can change an open incident's owner.
+        let matched = returned > 0 || collector.has_candidate();
         if wait == 0
-            || matched > 0
+            || matched
             || stop != "upper_bound"
             || !src.active
             || start.elapsed().as_millis() >= wait as u128
         {
-            break;
+            break matched;
         }
         std::thread::sleep(Duration::from_millis(wait.min(100)));
         src = Source::open(&path, session)?;
         cursor.bind(&mut src)?;
-    }
+    };
     out.flush()?;
     drop(out);
     let complete = cursor.at.offset == src.end.offset;
@@ -456,7 +458,7 @@ pub(super) fn run(cmd: &str, mut a: Args) -> Result<()> {
         response["time_window"] = f.window();
     }
     if wait > 0 {
-        let reason = if matched > 0 {
+        let reason = if matched {
             "matched"
         } else if !complete {
             "has_more"
@@ -470,7 +472,7 @@ pub(super) fn run(cmd: &str, mut a: Args) -> Result<()> {
     if format != "json" {
         response["type"] = "query_summary".into();
         response["format"] = format.into();
-        response["records_returned"] = matched.into();
+        response["records_returned"] = returned.into();
         if let Some(t) = text {
             response["text_presentation"] = t.summary();
         }
