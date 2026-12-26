@@ -491,6 +491,42 @@ fn indexed_crashes_with_time_window_still_report_time_unavailable() {
 }
 
 #[test]
+fn unresolved_counts_follow_page_boundaries_across_dense_and_sparse_runs() {
+    let s = Sandbox::new();
+    let rows: Vec<_> = (1..=325)
+        .map(|i| {
+            let mut r = row(i * 3, "event", None);
+            if matches!(i, 63 | 64 | 65 | 130 | 260) {
+                r["process"] = json!({"name":"com.app"});
+            } else if (131..=259).contains(&i) {
+                r["process"] = json!({"name":"other"});
+            }
+            r
+        })
+        .collect();
+    let file = s.file(&rows);
+    let mut token: Option<String> = None;
+    for count in [62, 0, 0, 64, 0, 65] {
+        let mut args = vec![
+            "query",
+            "--file",
+            &file,
+            "--index",
+            "--package=com.app",
+            "--limit=1",
+        ];
+        if let Some(cursor) = &token {
+            args.extend(["--cursor", cursor]);
+        }
+        let page = s.ok(&args);
+        assert_eq!(page["scan"]["indexed"], true);
+        assert_eq!(page["warnings"][0]["records"].as_u64().unwrap_or(0), count);
+        assert_eq!(page["complete"], count == 65);
+        token = Some(cursor(&page).to_owned());
+    }
+}
+
+#[test]
 fn indexed_paginated_package_query_counts_unresolved_per_page() {
     let s = Sandbox::new();
     let named = |seq, msg| {

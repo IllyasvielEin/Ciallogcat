@@ -232,7 +232,37 @@ pub(super) fn build(src: &mut Source) -> Result<PathBuf> {
 #[derive(Default)]
 pub(super) struct Plan {
     pub hits: Vec<(u64, u64, u64)>, // ordinal, byte offset, sequence
-    pub unresolved: Vec<u64>,
+    pub unresolved: Unresolved,
+}
+
+// The index lists unresolved ordinals in ascending order. Keep a word only
+// for nonempty spans, so an isolated warning never allocates for a long gap.
+#[derive(Default)]
+pub(super) struct Unresolved(Vec<(u64, u64)>);
+
+impl Unresolved {
+    fn push(&mut self, ordinal: u64) {
+        let base = ordinal / 64 * 64;
+        let bit = 1 << (ordinal - base);
+        if let Some((start, bits)) = self.0.last_mut()
+            && *start == base
+        {
+            *bits |= bit;
+        } else {
+            self.0.push((base, bit));
+        }
+    }
+
+    pub fn before(&self, end: u64) -> u64 {
+        self.0
+            .iter()
+            .take_while(|(base, _)| *base < end)
+            .map(|&(base, bits)| {
+                let width = (end - base).min(64);
+                u64::from((bits & (u64::MAX >> (64 - width))).count_ones())
+            })
+            .sum()
+    }
 }
 
 fn literal(f: &Filter) -> Vec<usize> {

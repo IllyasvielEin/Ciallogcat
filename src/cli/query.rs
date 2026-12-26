@@ -419,7 +419,7 @@ pub(super) fn run(cmd: &str, mut a: Args) -> Result<()> {
             }
         }
         if let Some(p) = &plan {
-            unresolved += p.unresolved.partition_point(|&i| i < cursor.seen) as u64;
+            unresolved += p.unresolved.before(cursor.seen);
         }
         reads += src.reads;
         if cursor.at.offset == src.end.offset
