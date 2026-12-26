@@ -16,6 +16,8 @@ pub(super) struct Status {
     pub worker_pid: u32,
     pub artifact_id: Option<SessionId>,
     pub session_id: Option<SessionId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_id: Option<SessionId>,
     pub record_schema_version: u8,
     pub state: String,
     pub reason: Option<String>,
@@ -110,6 +112,12 @@ pub(super) fn read(dir: &Path) -> Result<Status> {
     }
     Ok(s)
 }
+// A directory can be replaced between reading status and creating the marker.
+// Binding the ID in the filename makes the request atomic even in that race.
+pub(super) fn stop_path(dir: &Path, id: SessionId) -> PathBuf {
+    dir.join(format!("stop-{id}"))
+}
+
 pub(super) fn manage(cmd: &str, mut a: Args) -> Result<()> {
     let dir = PathBuf::from(a.required("session-dir")?);
     if cmd == "status" {
@@ -117,15 +125,15 @@ pub(super) fn manage(cmd: &str, mut a: Args) -> Result<()> {
         return emit(&read(&dir)?);
     }
     let deadline = Instant::now() + Duration::from_secs(a.number("wait-secs", 10, 1, 30)?);
-    let expected = a
-        .take("if-session-id")
-        .map(|id| SessionId::parse_str(&id).map_err(usage))
-        .transpose()?;
+    let expected = a.uuid("if-session-id")?;
+    let start_id = a.uuid("if-start-id")?;
     let force = a.has("force");
     a.done()?;
     let read_session = || {
         let status = read(&dir)?;
-        if expected.is_some() && status.session_id != expected {
+        if (expected.is_some() && status.session_id != expected)
+            || (start_id.is_some() && status.start_id != start_id)
+        {
             return Err(bad("session identity changed"));
         }
         Ok(status)
@@ -134,7 +142,16 @@ pub(super) fn manage(cmd: &str, mut a: Args) -> Result<()> {
     if status.terminal() {
         return emit(&status);
     }
-    let stop = dir.join("stop");
+    let stop = if expected.is_some() || start_id.is_some() {
+        stop_path(
+            &dir,
+            status
+                .session_id
+                .ok_or_else(|| bad("missing session identity"))?,
+        )
+    } else {
+        dir.join("stop")
+    };
     if let Err(e) = new_file(&stop)
         && !stop.symlink_metadata()?.is_file()
     {

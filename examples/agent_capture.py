@@ -21,10 +21,9 @@ TERMINAL = {"completed", "failed"}
 
 
 class WorkflowError(RuntimeError):
-    def __init__(self, code, message, *, session_created=False):
+    def __init__(self, code, message):
         super().__init__(message)
         self.code = code
-        self.session_created = session_created
 
 
 def unix_ms():
@@ -39,26 +38,8 @@ def remaining(deadline, cap):
 
 
 def command(cli, *args, timeout=15):
-    if args and args[0] == "start" and "--session-dir" in args:
-        session = Path(args[args.index("--session-dir") + 1])
-        start_id = str(uuid.uuid4())
-        receipt = session / f"start-{start_id}"
-        env = dict(os.environ, CIALLOGCAT_START_ID=start_id)
-        try:
-            return invoke(cli, args, timeout, env)
-        except (WorkflowError, OSError, subprocess.TimeoutExpired, KeyboardInterrupt) as error:
-            # Only the start client that won mkdir can leave this receipt.
-            created = receipt.is_file()
-            if isinstance(error, subprocess.TimeoutExpired) and created:
-                raise
-            raise WorkflowError(getattr(error, "code", type(error).__name__), str(error),
-                                session_created=created) from error
-    return invoke(cli, args, timeout)
-
-
-def invoke(cli, args, timeout, env=None):
     # subprocess.run kills and reaps this direct child on timeout/error.
-    result = subprocess.run([cli, *args], capture_output=True, text=True, env=env,
+    result = subprocess.run([cli, *args], capture_output=True, text=True,
                             encoding="utf-8", errors="replace", timeout=timeout)
     if result.returncode:
         try:
@@ -311,9 +292,10 @@ def run(args):
     stage = "start"
     baseline = None
     cleanup = False
-    stop_guard = []
+    start_id = str(uuid.uuid4())
+    stop_guard = ["--if-start-id", start_id]
     try:
-        flags = ["start", "--serial", args.serial,
+        flags = ["start", "--start-id", start_id, "--serial", args.serial,
                  "--duration-secs", str(args.duration_secs),
                  "--max-bytes", str(args.max_bytes), "--max-entries", str(args.max_entries)]
         if session:
@@ -324,7 +306,7 @@ def run(args):
         status = command(args.cli, *flags, timeout=remaining(ready_deadline, args.command_timeout))
         cleanup = True
         if status.get("session_id"):
-            stop_guard = ["--if-session-id", status["session_id"]]
+            stop_guard += ["--if-session-id", status["session_id"]]
         if session is None:
             returned = status.get("session_dir")
             if not isinstance(returned, str) or not Path(returned).is_absolute():
@@ -361,10 +343,12 @@ def run(args):
             report["failure_tail"]["reason"] = "interrupted"
     except (WorkflowError, OSError, subprocess.TimeoutExpired, KeyboardInterrupt) as error:
         if stage == "start":
-            cleanup = isinstance(error, subprocess.TimeoutExpired) or getattr(error, "session_created", False)
+            cleanup = (isinstance(error, (subprocess.TimeoutExpired, KeyboardInterrupt))
+                       or getattr(error, "code", "") == "timeout")
         problem(stage, error)
     finally:
-        if cleanup and session and session.is_dir():
+        cleanup = cleanup and session is not None and session.is_dir()
+        if cleanup:
             # One interrupt may kill the stop client before it writes the marker.
             # Retry this idempotent operation once, with the same finite bound.
             for attempt in range(2):
@@ -377,7 +361,10 @@ def run(args):
                     continue
                 except (WorkflowError, OSError, subprocess.TimeoutExpired) as error:
                     problem("stop", error)
+                    if getattr(error, "code", "") == "invalid_session":
+                        cleanup = False
                 break
+        if cleanup:
             if report["capture"] is None:
                 try:
                     report["capture"] = command(args.cli, "status", "--session-dir", str(session),

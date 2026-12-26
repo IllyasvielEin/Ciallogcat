@@ -196,7 +196,34 @@ pub(super) mod start_race {
             assert!(Instant::now() < deadline);
             thread::sleep(Duration::from_millis(1));
         }
+        if dir.parent().unwrap().join("exit-running").exists() {
+            let header =
+                DocumentHeader::live(SessionId::new_v4(), "TEST".into(), LogBuffer::defaults());
+            let mut data = Vec::new();
+            document::encode(&mut data, &header).unwrap();
+            let bytes = data.len() as u64;
+            fs::write(dir.join("logs.jsonl"), data).unwrap();
+            Status {
+                kind: "status".into(),
+                session_dir: dir,
+                session_id: Some(header.session_id),
+                artifact_id: Some(header.artifact_id),
+                record_schema_version: document::SCHEMA_VERSION,
+                state: "running".into(),
+                readiness: Some("adb_process_started".into()),
+                bytes,
+                visible_end: Position {
+                    offset: bytes,
+                    seq: 0,
+                },
+                ..Default::default()
+            }
+            .publish()
+            .unwrap();
+            std::process::exit(1);
+        }
         let config = Config {
+            start_id: None,
             adb: dir.parent().unwrap().join("adb"),
             serial: "TEST-USB".into(),
             buffers: LogBuffer::defaults(),
@@ -208,6 +235,19 @@ pub(super) mod start_race {
         if let Err(e) = execute("__worker", Some(dir.to_str().unwrap().into()), config) {
             std::process::exit(e.exit);
         }
+    }
+
+    #[test]
+    fn start_rejects_exited_worker_with_running_status() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("exit-running"), []).unwrap();
+        let dir = root.path().join(SESSION);
+        let result = start(Some(dir.to_str().unwrap().into()));
+        let status = read(&dir).unwrap();
+        assert_eq!(status.state, "running");
+        assert!(query::mark(&dir, &status).is_ok());
+        let err = result.unwrap_err();
+        assert_eq!((err.code, err.exit), ("session_failed", 3));
     }
 
     #[cfg(unix)]

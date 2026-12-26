@@ -431,6 +431,25 @@ class WorkflowTests(unittest.TestCase):
         self.assertIsNone(report["action"])
         self.assertEqual([c[0] for c in self.calls], ["start", "stop", "query"])
 
+    def test_start_timeout_only_stops_its_own_launch(self):
+        self.start_error = subprocess.TimeoutExpired("start", 15)
+        self.pages = [page(state="completed")]
+        code, _ = self.run_workflow()
+        self.assertEqual(code, 1)
+        start, stop = (call[1] for call in self.calls[:2])
+        self.assertEqual(stop[0], "stop")
+        self.assertIn("--if-start-id", stop)
+        self.assertEqual(stop[stop.index("--if-start-id") + 1],
+                         start[start.index("--start-id") + 1])
+
+    def test_rejected_timeout_cleanup_never_queries_another_session(self):
+        self.start_error = subprocess.TimeoutExpired("start", 15)
+        self.stop_error = capture.WorkflowError("invalid_session", "session identity changed")
+        code, report = self.run_workflow()
+        self.assertEqual(code, 1)
+        self.assertIsNone(report["capture"])
+        self.assertEqual([c[0] for c in self.calls], ["start", "stop"])
+
     def test_query_error_preserves_action_and_capture(self):
         self.pages[1] = capture.WorkflowError("invalid_source", "broken source")
         code, report = self.run_workflow()

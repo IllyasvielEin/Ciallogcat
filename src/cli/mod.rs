@@ -136,6 +136,11 @@ impl Args {
     fn take(&mut self, key: &str) -> Option<String> {
         self.0.remove(key)
     }
+    fn uuid(&mut self, key: &str) -> Result<Option<ciallogcat::session::SessionId>> {
+        self.take(key)
+            .map(|id| id.parse().map_err(usage))
+            .transpose()
+    }
     fn has(&mut self, key: &str) -> bool {
         self.take(key).is_some()
     }
@@ -247,6 +252,11 @@ fn execute() -> Result<()> {
                 _ => a.take("session-dir"),
             };
             let config = capture::Config {
+                start_id: if cmd == "capture" {
+                    None
+                } else {
+                    a.uuid("start-id")?
+                },
                 serial,
                 buffers,
                 scope,

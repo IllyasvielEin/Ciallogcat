@@ -82,7 +82,7 @@ transport is text threadtime. Select a comma-separated subset of `main`,
 ## Run a session
 
 ```text
-ciallogcat-cli start --serial SERIAL [--adb PATH] [--session-dir NEW_DIR]
+ciallogcat-cli start --serial SERIAL [--adb PATH] [--session-dir NEW_DIR] [--start-id UUID]
   [--buffers main,system,crash] [--dump] [--tail N | --since DEVICE_TIME]
   [--duration-secs 600] [--max-bytes 1073741824] [--max-entries 10000000]
   [--transport text]
@@ -100,11 +100,15 @@ ciallogcat-cli status --session-dir DIR
 ```
 
 ```text
-ciallogcat-cli stop --session-dir DIR [--if-session-id UUID] [--wait-secs 10] [--force]
+ciallogcat-cli stop --session-dir DIR [--if-session-id UUID] [--if-start-id UUID]
+  [--wait-secs 10] [--force]
 ```
 
 Pass the `session_id` from `start` to `--if-session-id` to prevent cleanup
-from stopping a different session at the same path. The wait range is 1–30 seconds. A stale
+from stopping a different session at the same path. If the caller may time out
+before receiving that ID, supply a fresh UUID to `--start-id` and reuse it with
+`--if-start-id` during cleanup. All supplied IDs must match the published status.
+The wait range is 1–30 seconds. A stale
 heartbeat leaves the worker state unknown. If normal shutdown times out,
 `--force` freezes the last published prefix as `abandoned`. It never signals
 a PID from disk. Check `worker_exit_confirmed` before assuming cleanup succeeded.

@@ -112,6 +112,9 @@ impl AppConfig {
                 fields.retain(|key, value| {
                     serde_json::from_value::<Self>(serde_json::json!({key: value})).is_ok()
                 });
+                if fields.contains_key("regex") {
+                    fields.remove("use_regex");
+                }
                 serde_json::from_value(fields.into())
             })
             .unwrap_or_default();

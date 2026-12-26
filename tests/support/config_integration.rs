@@ -76,9 +76,28 @@ fn invalid_memory_limit_preserves_preferences_across_save() {
 }
 
 #[test]
+fn canonical_regex_wins_over_alias_across_save() {
+    run_worker("regex-alias");
+}
+
+#[test]
 #[ignore = "internal worker; outer test provides an isolated environment and deadline"]
 fn config_worker() {
     let mode = env::var("CIALLOGCAT_CONFIG_TEST_MODE").unwrap();
+    if mode == "regex-alias" {
+        let path = config_path().unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            path,
+            r#"{"regex":true,"use_regex":false,"filter_history":["keep"]}"#,
+        )
+        .unwrap();
+        AppConfig::load().save().unwrap();
+        let saved = AppConfig::load();
+        assert_eq!(saved.filter_history, ["keep"]);
+        assert!(saved.filter.regex);
+        return;
+    }
     if mode == "invalid-memory-limit" {
         let path = config_path().unwrap();
         fs::create_dir_all(path.parent().unwrap()).unwrap();

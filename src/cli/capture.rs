@@ -18,6 +18,7 @@ use std::{
 };
 
 pub(super) struct Config {
+    pub start_id: Option<SessionId>,
     pub adb: PathBuf,
     pub serial: String,
     pub buffers: Vec<LogBuffer>,
@@ -42,6 +43,7 @@ pub(super) fn execute(cmd: &str, path: Option<String>, config: Config) -> Result
         (_, Some(path)) => Box::new(new_file(Path::new(path))?),
     };
     let mut status = Status {
+        start_id: config.start_id,
         session_dir: dir,
         kind: "status".into(),
         state: "starting".into(),
@@ -85,12 +87,6 @@ fn start(specified: Option<String>) -> Result<()> {
         io::ErrorKind::AlreadyExists => error("session_exists", e, 3),
         _ => e.into(),
     })?;
-    // Let a caller interrupted before readiness prove it won directory creation.
-    if let Ok(id) = std::env::var("CIALLOGCAT_START_ID") {
-        let id = SessionId::parse_str(&id).map_err(usage)?;
-        new_file(&dir.join(format!("start-{id}")))?;
-        cmd.env_remove("CIALLOGCAT_START_ID");
-    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -116,29 +112,40 @@ fn start(specified: Option<String>) -> Result<()> {
             if status.state == "failed" {
                 return Err(error("adb_error", status.error.unwrap_or_default(), 4));
             }
-            if status.readiness.is_some() && status.bytes > 0 {
-                let mut response = serde_json::to_value(&status)?;
-                response["mark"] = query::mark(&dir, &status)?.into();
-                return emit(&response);
+            if status.readiness.is_some()
+                && status.bytes > 0
+                && (!exited || status.state == "completed")
+            {
+                let mark = query::mark(&dir, &status);
+                // A killed worker may leave a fully readable running snapshot.
+                if status.state == "completed" || worker.try_wait()?.is_none() {
+                    let mut response = serde_json::to_value(&status)?;
+                    response["mark"] = mark?.into();
+                    return emit(&response);
+                }
             }
-        }
-        if exited {
-            return Err(error("session_failed", "worker ended before readiness", 3));
         }
         #[cfg(test)]
         tests::start_race::finish_after_status_check(&dir, &mut worker);
+        if exited {
+            return Err(error("session_failed", "worker ended before readiness", 3));
+        }
         if worker.try_wait()?.is_some() {
-            // The worker may have published its final status since our read.
+            // Re-read once in case a terminal status was published after our read.
             exited = true;
             continue;
         }
         if Instant::now() >= deadline {
-            let _ = new_file(&dir.join("stop"));
-            return Err(error(
-                "timeout",
-                "worker readiness timed out, stop requested",
-                6,
-            ));
+            let message = if let Ok(status) = read(&dir)
+                && status.worker_pid == worker.id()
+                && let Some(id) = status.session_id
+                && new_file(&session_management::stop_path(&dir, id)).is_ok()
+            {
+                "worker readiness timed out, stop requested"
+            } else {
+                "worker readiness timed out, could not confirm stop request"
+            };
+            return Err(error("timeout", message, 6));
         }
         thread::sleep(Duration::from_millis(20));
     }
@@ -223,6 +230,7 @@ fn run(config: Config, status: &mut Status, sink: Box<dyn Write + Send>) -> Resu
     status.session_id = Some(session.id());
     let dir = status.session_dir.clone();
     let live = !dir.as_os_str().is_empty();
+    let session_stop = session_management::stop_path(&dir, session.id());
     let mut batch = Batch {
         publish: true,
         ..Default::default()
@@ -278,7 +286,7 @@ fn run(config: Config, status: &mut Status, sink: Box<dyn Write + Send>) -> Resu
                 Some("failed")
             } else if cancel.load(Ordering::Acquire) {
                 Some("interrupted")
-            } else if heartbeat && live && dir.join("stop").exists() {
+            } else if heartbeat && live && (session_stop.is_file() || dir.join("stop").exists()) {
                 Some("stopped")
             } else if t >= deadline {
                 Some("duration_limit")

@@ -293,6 +293,81 @@ fn native_executable_protocol_handles_paths_unicode_invalid_utf8_and_partial_eof
 }
 
 #[test]
+fn timeout_cleanup_requires_the_matching_start_id() {
+    let s = Sandbox::new("once_then_idle");
+    let dir = s.path("session");
+    let launch = uuid::Uuid::new_v4().to_string();
+    let started = s.ok(&[
+        "start",
+        "--serial",
+        "TEST-USB",
+        "--session-dir",
+        &dir,
+        "--adb",
+        s.adb.to_str().unwrap(),
+        "--start-id",
+        &launch,
+        "--duration-secs",
+        "10",
+    ]);
+    assert_eq!(started["start_id"], launch);
+    let (ok, _, err) = s.run(&[
+        "stop",
+        "--session-dir",
+        &dir,
+        "--if-start-id",
+        &uuid::Uuid::new_v4().to_string(),
+    ]);
+    assert!(!ok);
+    assert_eq!(
+        serde_json::from_str::<Value>(&err).unwrap()["error"]["code"],
+        "invalid_session"
+    );
+    let marker = Path::new(&dir).join(format!("stop-{}", started["session_id"].as_str().unwrap()));
+    assert!(!marker.exists());
+    let stopped = s.ok(&["stop", "--session-dir", &dir, "--if-start-id", &launch]);
+    assert_eq!(stopped["reason"], "stopped");
+    assert!(marker.is_file());
+    assert!(!Path::new(&dir).join("stop").exists());
+}
+
+#[test]
+fn guarded_stop_only_reaches_the_named_worker() {
+    let s = Sandbox::new("once_then_idle");
+    let dir = s.path("session");
+    let started = s.ok(&[
+        "start",
+        "--serial",
+        "TEST-USB",
+        "--session-dir",
+        &dir,
+        "--adb",
+        s.adb.to_str().unwrap(),
+        "--duration-secs",
+        "10",
+    ]);
+    let id = started["session_id"].as_str().unwrap();
+    let session = Path::new(&dir);
+    // Simulate the previous owner's request landing in a replacement directory.
+    fs::write(session.join(format!("stop-{}", uuid::Uuid::new_v4())), []).unwrap();
+    let until = Instant::now() + Duration::from_secs(3);
+    loop {
+        let status = s.ok(&["status", "--session-dir", &dir]);
+        assert_eq!(status["state"], "running");
+        if status["updated_unix_ms"].as_u64().unwrap()
+            > started["updated_unix_ms"].as_u64().unwrap() + 100
+        {
+            break;
+        }
+        assert!(Instant::now() < until);
+    }
+    let stopped = s.ok(&["stop", "--session-dir", &dir, "--if-session-id", id]);
+    assert_eq!(stopped["reason"], "stopped");
+    assert!(!session.join("stop").exists());
+    assert!(session.join(format!("stop-{id}")).is_file());
+}
+
+#[test]
 fn native_background_stop_reaps_idle_child_and_publishes_finalized_snapshot() {
     let s = Sandbox::new("once_then_idle");
     let dir = s.path("session");
