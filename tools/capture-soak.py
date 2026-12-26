@@ -26,12 +26,13 @@ def main():
     if args.adb:
         adb = str(Path(args.adb).absolute())
     else:
+        env["CIALLOGCAT_SOAK_SERIAL"] = args.serial
         adb_file = root / "synthetic-adb"
         # Independent finite source; never delegates to a real ADB executable.
         adb_file.write_text('''#!/usr/bin/env python3
 import os,sys,time,threading
 threading.Timer(''' + str(args.seconds + 60) + ''',lambda:os._exit(124)).start()
-if sys.argv[1:] != ['-s','SOAK-SYNTHETIC','logcat','-v','threadtime','-T','1','-b','main','-b','system','-b','crash']: os._exit(2)
+if sys.argv[1:] != ['-s',os.environ['CIALLOGCAT_SOAK_SERIAL'],'logcat','-v','threadtime','-T','1','-b','main','-b','system','-b','crash']: os._exit(2)
 index=0
 deadline=time.monotonic()
 while True:

@@ -18,7 +18,7 @@ Accepted argv, and only these forms:
 
 
 SCOPE is -T N/TIME, -t N/TIME or -d. Calendar TIME is a single quoted shell word.
-The history scenario has three stored records at 10-23 12:00:01/02/03.000;
+The history scenario has three stored records at 2026-10-23 12:00:01/02/03.000 UTC;
 following emits a fourth record then idles. Dump selects history and exits.
 
 SERIAL must be an available device in the selected scenario. BUFFER is one of
@@ -93,6 +93,7 @@ that copy; never place generated traces or executables in the source tree.
 
 from __future__ import annotations
 
+import calendar
 import json
 import os
 import re
@@ -340,6 +341,17 @@ def diagnostic(command: str, args: list[str], scenario: str) -> int:
     return 0
 
 
+def history_time(value: str) -> tuple[int, int]:
+    whole, fraction = value.split(".")
+    if whole.isdigit():
+        seconds = int(whole)
+    else:
+        if whole.count("-") == 1:
+            whole = "2026-" + whole
+        seconds = calendar.timegm(time.strptime(whole, "%Y-%m-%d %H:%M:%S"))
+    return seconds, int(fraction.ljust(9, "0"))
+
+
 def logcat(args: list[str], scenario: str) -> int:
     if scenario == "history":
         flag = args[5]
@@ -349,7 +361,8 @@ def logcat(args: list[str], scenario: str) -> int:
             if value.isdigit():
                 records = records[-int(value):]
             else:
-                records = [(t, msg) for t, msg in records if t >= value]
+                since = history_time(value)
+                records = [(t, msg) for t, msg in records if history_time(t) >= since]
         for timestamp, message in records:
             write_all(1, f"{timestamp} 1234 1235 I History: {message}\n".encode())
         if flag == "-T":

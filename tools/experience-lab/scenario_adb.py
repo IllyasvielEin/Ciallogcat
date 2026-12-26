@@ -119,6 +119,8 @@ def control(action: str) -> int:
         elif action in ("checkout", "crash"):
             state["quiet"] = False
         state["revision"] += 1
+        if action in ("offline", "stop"):
+            state["disconnect_revision"] = state["revision"]
         state["phase"] = action
         state["updated_at"] = now()
         state["events"] = (state["events"] + [{"id": state["revision"], "action": action,
@@ -229,7 +231,7 @@ def stream() -> int:
     write_all(b"--------- beginning of main\n")
     while True:
         state = read_state()
-        if not state["online"] or state["stopped"]:
+        if not state["online"] or state["stopped"] or state.get("disconnect_revision", 0) > last_event:
             reason = "device offline" if not state["online"] else "lab stream stopped"
             print(f"scenario_adb: {reason}", file=sys.stderr, flush=True)
             trace("stream_exit", phase=state["phase"], reason=reason, code=17)

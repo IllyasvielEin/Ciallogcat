@@ -63,7 +63,8 @@ def validate(path, count, size, source):
                 require(type(row["seq"]) is int and row["seq"] == index + 1,
                         "missing/duplicate/out-of-order sequence")
                 identity = row["provenance"]
-                require(identity["seq"] == row["seq"]
+                require(all(type(identity[key]) is int for key in ("seq", "attempt", "segment"))
+                        and identity["seq"] == row["seq"]
                         and identity["session_id"] == header["session_id"]
                         and identity["segment"] == identity["attempt"] == 1,
                         "provenance mismatch or replay reconnect")

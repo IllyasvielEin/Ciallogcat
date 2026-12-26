@@ -157,11 +157,13 @@ try:
   for code in reversed(codes):T.XTestFakeKeyEvent(display,code,0,0)
   X.XSync(display,0);time.sleep(.03)
  def text(value):
-  names={' ':'space','/':'slash','.':'period','-':'minus','_':'underscore',':':'colon','\\':'backslash'}
+  names={' ':'space','`':'grave','-':'minus','=':'equal','[':'bracketleft',']':'bracketright',
+         '\\':'backslash',';':'semicolon',"'":'apostrophe',',':'comma','.':'period','/':'slash'}
+  shifted=dict(zip('~!@#$%^&*()_+{}|:"<>?',"`1234567890-=[]\\;',./"))
   for char in value:
-   if not char.isascii():raise RuntimeError('ASCII-only injected text')
-   mods=['Shift_L'] if char.isupper() or char in '_:' else []
-   stroke(names.get(char,char.lower()),mods)
+   if not ' ' <= char <= '~':raise RuntimeError('printable ASCII-only injected text')
+   key=shifted.get(char,char.lower())
+   stroke(names.get(key,key),['Shift_L'] if key!=char else [])
  def geometry():
   r=U();x=I();y=I();w=C.c_uint();h=C.c_uint();border=C.c_uint();depth=C.c_uint()
   X.XGetGeometry(display,window,C.byref(r),C.byref(x),C.byref(y),C.byref(w),C.byref(h),C.byref(border),C.byref(depth))
