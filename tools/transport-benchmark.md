@@ -8,7 +8,7 @@ USB transfer, GUI work and durable storage are outside this measurement.
 ~~~sh
 python3 -B -m unittest discover -s tools -p 'test_transport_benchmark.py'
 python3 -B tools/transport-benchmark.py --cli target/release/ciallogcat-cli \
-  --output-dir /tmp/ciallogcat-capture-smoke --smoke
+  --output-dir target/ciallogcat-capture-smoke --smoke
 ~~~
 
 Choose a new output directory for every run. Smoke mode checks 64 short and
@@ -18,13 +18,16 @@ comparisons. They contain 50,000 messages of 128 bytes and 20,000 of 2,048 bytes
 ~~~sh
 python3 -B tools/transport-benchmark.py --cli target/release/ciallogcat-cli \
   --baseline-cli /path/to/frozen-cli --trials 7 \
-  --output-dir /tmp/ciallogcat-capture-paired
+  --output-dir target/ciallogcat-capture-paired
 ~~~
 
 The optional baseline must accept the same dump flags and write native text
 schema 3. Both executables receive identical inputs. The runner alternates
 their order, excludes one warmup and calculates medians across successful
 measured runs. The default is five rounds and the accepted range is 1–10.
+
+Add `--summary-only` to print a single final JSON summary, including the report
+path and success flag. This keeps all measurements and the same exit status.
 
 Read the per-run journal in **runs.jsonl** and the aggregate in **report.json**.
 The runner checks every replay line, decoded field, sequence and provenance,

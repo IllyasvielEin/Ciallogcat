@@ -249,6 +249,7 @@ def main():
     parser.add_argument("--trials", type=int, help="measured rounds (default 5; 1 with --smoke)")
     parser.add_argument("--baseline-cli", type=Path, help="historical binary supporting native text schema 3")
     parser.add_argument("--smoke", action="store_true", help="64 short / 32 long records; tool validation only")
+    parser.add_argument("--summary-only", action="store_true", help="print just the final summary and keep all measurements on disk")
     args = parser.parse_args()
     if args.trials is None:
         args.trials = 1 if args.smoke else 5
@@ -313,9 +314,11 @@ def main():
                 case["summary"] = summarize(case["runs"], combinations, args.trials)
                 case["median"] = {combo: stats["median"] for combo, stats in case["summary"].items()}
                 save_report(root, report)
+                line = json.dumps({"case": name, **run})
                 with (root / "runs.jsonl").open("a", encoding="utf-8") as journal:
-                    journal.write(json.dumps({"case": name, **run}) + "\n")
-                print(json.dumps({"case": name, **run}), flush=True)
+                    journal.write(line + "\n")
+                if not args.summary_only:
+                    print(line, flush=True)
     report["cli_sha256_after"] = sha256(cli)
     report["cli_unchanged"] = report["cli_sha256_after"] == report["cli_sha256"]
     report["baseline_cli_sha256_after"] = sha256(baseline) if baseline else None

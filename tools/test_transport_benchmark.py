@@ -124,10 +124,16 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(current[current.index("--max-entries") + 1], "2")
 
     def test_current_only_run_completes_without_a_baseline_binary(self):
+        self.check_current_only([], True)
+
+    def test_summary_only_retains_failing_runs_and_exit_status(self):
+        self.check_current_only(["--summary-only"], False)
+
+    def check_current_only(self, options, success):
         output = self.root / "report"
         def capture(cli, replay, root, source, count, size, trial, combo):
             (root / "not-retained.jsonl").write_text("fixture")
-            return {"combination": combo, "warmup": trial == 0, "success": True,
+            return {"combination": combo, "warmup": trial == 0, "success": success,
                     "artifact": "not-retained.jsonl", "wall_s": 1, "records_per_s": count,
                     "message_mib_per_s": 1, "cpu_s": 1, "cpu_user_s": .8,
                     "cpu_system_s": .2, "cli_sampled_peak_rss_kib": 4000,
@@ -136,16 +142,22 @@ class EvidenceTests(unittest.TestCase):
         def inputs(source, count, size):
             source.write_bytes(b"text")
         with (patch.object(sys, "argv", ["benchmark", "--cli", sys.executable,
-                                       "--output-dir", str(output), "--smoke"]),
+                                       "--output-dir", str(output), "--smoke", *options]),
               patch.object(bench.platform, "system", return_value="Linux"),
               patch.object(bench, "inputs", side_effect=inputs),
               patch.object(bench, "sha256", return_value="fixed"),
               patch.object(bench, "run_capture", side_effect=capture),
-              contextlib.redirect_stdout(io.StringIO())):
-            self.assertEqual(bench.main(), 0)
+              contextlib.redirect_stdout(io.StringIO()) as stdout):
+            self.assertEqual(bench.main(), 0 if success else 1)
         report = json.loads((output / "report.json").read_text())
-        self.assertTrue(report["success"])
-        self.assertEqual(report["state"], "completed")
+        journal = [json.loads(line) for line in (output / "runs.jsonl").read_text().splitlines()]
+        self.assertEqual(len(journal), 4)
+        self.assertEqual(journal, [dict(case=c["name"], **r) for c in report["cases"] for r in c["runs"]])
+        lines = [json.loads(line) for line in stdout.getvalue().splitlines()]
+        self.assertEqual(lines[:-1], [] if "--summary-only" in options else journal)
+        self.assertEqual(lines[-1]["success"], success)
+        self.assertEqual(report["success"], success)
+        self.assertEqual(report["state"], "completed" if success else "failed")
         self.assertIsNone(report["baseline_cli"])
         self.assertTrue(report["baseline_cli_unchanged"])
 
